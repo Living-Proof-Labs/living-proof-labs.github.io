@@ -52,6 +52,12 @@ class HtmlRoutes(unittest.TestCase):
         self.assertIn(f' · content {label} · publisher ', text)
         self.assertNotIn(lock['commit'][:7], text)
 
+    def test_guide_has_run_integrity_checks_and_terms_anchor(self):
+        page = (SITE / 'reading-reports.html').read_text()
+        self.assertIn('id="run-integrity-checks-and-terms"', page)
+        text = ' '.join(html.unescape(re.sub(r'<[^>]+>', ' ', page)).split())
+        self.assertIn('Run Integrity checks and terms', text)
+
     def test_guide_canonical_url_is_html_route(self):
         canonical = re.search(r'<link rel="canonical" href="([^"]+)"',
                               (SITE / 'reading-reports.html').read_text())
