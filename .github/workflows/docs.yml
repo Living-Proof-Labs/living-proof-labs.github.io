@@ -367,3 +367,45 @@ jobs:
         id: deployment
         with:
           artifact_name: github-pages-${{ github.run_attempt }}
+  # The deploy job ends at deploy-pages, so a skipped, failed or CDN-stale deploy would
+  # leave the homepage on an older content pin while the run stays green. This checks
+  # the live build.json from the outside, against the lock this commit deployed. It
+  # fails unless main has moved on, because the deploy skips a superseded revision.
+  post-deploy-check:
+    needs: [build, release, deploy]
+    if: >-
+      !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      needs.release.outputs.published == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Require the deploy job to have succeeded
+        env:
+          DEPLOY_RESULT: ${{ needs.deploy.result }}
+        run: test "$DEPLOY_RESULT" = success
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Read the content pin this commit deployed
+        id: lock
+        run: |
+          set -euo pipefail
+          {
+            echo "commit=$(jq -er .commit content.lock.json)"
+            echo "manifest=$(jq -er .manifest_sha256 content.lock.json)"
+          } >> "$GITHUB_OUTPUT"
+      - uses: Living-Proof-Labs/.github/actions/post-release-check@v1.6.0
+        with:
+          mode: live
+          checkout: 'false'
+          commit: ${{ github.sha }}
+          manual-url: https://docs.livingprooflabs.com/
+          expect: |
+            source_commit={commit}
+            publisher.version=${{ needs.build.outputs.artifact-version }}
+            content.commit=${{ steps.lock.outputs.commit }}
+            content.locked_commit=${{ steps.lock.outputs.commit }}
+            content.manifest_sha256=${{ steps.lock.outputs.manifest }}
