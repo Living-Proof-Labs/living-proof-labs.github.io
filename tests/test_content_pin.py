@@ -40,8 +40,8 @@ def make_content_repo(repo, *, tag='v1.0.0', tag_on_branch_only=False):
     return commit
 
 
-REVIEWED_SOURCE = 'b4516c567fc6d37ef11f9bdf16bfd2e3be8830f5'
-REVIEWED_DIGEST = '856c3055f4ba8074af498ff56f8a356ec7ce900018a5009332f5330eeb2fb8e4'
+REVIEWED_SOURCE = 'de5b821130ef1b68948fb6fd56eedac03895a069'
+REVIEWED_DIGEST = '2a77ad8620c0ca3fac2e049c2ad19dd66f9170189769dc0db8dff467a722ae96'
 
 
 class CommittedLock(unittest.TestCase):
