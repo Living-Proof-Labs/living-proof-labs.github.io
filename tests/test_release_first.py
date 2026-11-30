@@ -62,9 +62,26 @@ class ReleaseFirstGraph(unittest.TestCase):
 
     def test_verify_gates_the_release_and_the_build_does_not(self):
         release = jobs()['release']
-        self.assertEqual(needs(release), {'version', 'verify'})
+        self.assertEqual(needs(release), {'verify'})
         self.assertIn("needs.verify.result == 'success'", release['if'])
         self.assertNotIn('needs.build', json.dumps(release))
+        self.assertNotIn('needs.version', json.dumps(release))
+        writer = next(s for s in release['steps'] if 'semantic-release@' in s.get('uses', ''))
+        self.assertEqual(writer['with'], {'token': '${{ github.token }}'})
+
+    def test_no_forecast_runs_on_a_main_push(self):
+        # collaboration-guidelines docs/releases.md L176-180: no forecast before `release`.
+        version = jobs()['version']
+        self.assertEqual(version['if'],
+                         "(github.event_name == 'pull_request' && github.base_ref == 'main') || "
+                         "(github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch')")
+        build = jobs()['build']
+        plan = next(s for s in build['steps'] if 'check-plan' in s.get('run', ''))
+        self.assertEqual(plan['env']['PLAN_RUN_ID'],
+                         "${{ github.event_name == 'push' && github.run_id || needs.version.outputs.run-id }}")
+        self.assertEqual(plan['env']['PLAN_RUN_ATTEMPT'],
+                         "${{ github.event_name == 'push' && github.run_attempt "
+                         "|| needs.version.outputs.run-attempt }}")
 
     def test_the_versioned_build_follows_the_release_on_a_main_push(self):
         build = jobs()['build']
@@ -97,7 +114,7 @@ class ReleaseFirstGraph(unittest.TestCase):
         gate = jobs()['verification-gate']
         self.assertIn('verify', needs(gate))
         allowed = json.loads(gate['env']['ALLOWED_SKIPS'])
-        self.assertEqual(set(allowed['push']), {'build', 'verify-transport'})
+        self.assertEqual(set(allowed['push']), {'version', 'build', 'verify-transport'})
         self.assertEqual(set(allowed['pull_request']), {'verify'})
         self.assertIn('verify', allowed['merge_group'])
         self.assertIn('verify', allowed['workflow_dispatch'])
