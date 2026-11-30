@@ -97,10 +97,9 @@ for pull requests and an explicit delivery retry; both run the same build,
 checks and artifact seal. Main is release-first (collaboration-guidelines
 `docs/releases.md`): an unversioned `verify` runs the same `task verify` on the
 exact commit with the `development` label and seals nothing, and it gates
-`release`. Pull requests and ordinary no-release main runs cannot publish. On a
-release-worthy main run, the shared release writer receives the planned version
-and commit, checks out that commit and refuses to tag if the plan changed. Only
-after it published `v<version>` at that commit does `build` build and seal the
+`release`. A main push resolves no separate forecast before `release`; the
+shared release writer decides the version for that exact commit. Pull requests
+and ordinary no-release main runs cannot publish. Only after it published `v<version>` at that commit does `build` build and seal the
 site from the release's `version` and `commit` for `deploy`. If
 main advances while the writer is checking the branch, the writer still tags
 that sealed commit and does not update main. Main publication runs one at a

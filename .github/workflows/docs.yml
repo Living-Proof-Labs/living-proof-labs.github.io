@@ -22,6 +22,11 @@ concurrency:
   cancel-in-progress: false
 jobs:
   version:
+    # No forecast on a main push (collaboration-guidelines docs/releases.md L176-180).
+    # Pull requests and the workflow_dispatch retry of an existing tag still plan here.
+    if: >-
+      (github.event_name == 'pull_request' && github.base_ref == 'main') ||
+      (github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch')
     permissions:
       contents: read
     uses: Living-Proof-Labs/collaboration-guidelines/.github/workflows/semantic-release-candidate.yml@v9.11.0
@@ -67,9 +72,10 @@ jobs:
   build:
     needs: [version, release]
     if: >-
-      !cancelled() && needs.version.result == 'success' &&
-      (github.event_name != 'push' ||
-       (needs.release.result == 'success' &&
+      !cancelled() &&
+      ((github.event_name != 'push' && needs.version.result == 'success') ||
+       (github.event_name == 'push' &&
+        needs.release.result == 'success' &&
         needs.release.outputs.published == 'true' &&
         needs.release.outputs.version != '' &&
         needs.release.outputs.git-tag == format('v{0}', needs.release.outputs.version) &&
@@ -90,6 +96,8 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Require the exact shared version plan for this build attempt
+        # Pull requests and the workflow_dispatch replay only; a main push builds from `release`.
+        if: github.event_name != 'push'
         env:
           EXPECTED_PUBLISHER_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           PLAN_RUN_ID: ${{ needs.version.outputs.run-id }}
@@ -197,7 +205,7 @@ jobs:
     permissions: {}
     env:
       NEEDS_JSON: ${{ toJSON(needs) }}
-      ALLOWED_SKIPS: '{"pull_request": ["verify"], "push": ["build", "verify-transport"], "workflow_dispatch": ["verify", "verify-transport"], "merge_group": ["version", "verify", "build", "verify-transport"]}'
+      ALLOWED_SKIPS: '{"pull_request": ["verify"], "push": ["version", "build", "verify-transport"], "workflow_dispatch": ["verify", "verify-transport"], "merge_group": ["version", "verify", "build", "verify-transport"]}'
     steps:
       - name: Require complete successful verification evidence
         run: |
@@ -225,14 +233,10 @@ jobs:
           PYTHON
   release:
     # Release-first (#135): `verify` gates the release; the versioned build follows it.
-    needs: [version, verify]
+    needs: [verify]
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main' &&
       needs.verify.result == 'success' &&
-      needs.version.outputs.git-tag != '' &&
-      needs.version.outputs.commit == github.sha &&
-      needs.version.outputs.run-id == github.run_id &&
-      needs.version.outputs.run-attempt == github.run_attempt &&
       (vars.RELEASES_ENABLED == '' || vars.RELEASES_ENABLED == 'true')
     runs-on: ubuntu-24.04
     permissions:
@@ -275,13 +279,10 @@ jobs:
         id: release
         with:
           token: ${{ github.token }}
-          expected-version: ${{ needs.version.outputs.version }}
-          expected-commit: ${{ needs.version.outputs.commit }}
   deploy:
     needs: [version, build, release]
     if: >-
-      !cancelled() && github.ref == 'refs/heads/main' &&
-      needs.version.result == 'success' && needs.build.result == 'success' &&
+      !cancelled() && github.ref == 'refs/heads/main' && needs.build.result == 'success' &&
       needs.build.outputs.artifact-run-id == github.run_id &&
       needs.build.outputs.artifact-attempt == github.run_attempt &&
       ((github.event_name == 'push' && needs.release.result == 'success' &&
@@ -291,7 +292,8 @@ jobs:
         needs.release.outputs.commit == github.sha &&
         needs.build.outputs.artifact-version == needs.release.outputs.version &&
         needs.build.outputs.artifact-commit == needs.release.outputs.commit) ||
-       (github.event_name == 'workflow_dispatch' && inputs.release_tag != ''))
+       (github.event_name == 'workflow_dispatch' && inputs.release_tag != '' &&
+        needs.version.result == 'success'))
     env:
       PUBLISHER_SHA: ${{ needs.build.outputs.artifact-commit }}
       PUBLISHER_VERSION: ${{ needs.build.outputs.artifact-version }}

@@ -244,12 +244,12 @@ class DeployWorkflow(unittest.TestCase):
         for step in build['steps']:
             for term in ('PUBLISHER_TAG', 'git-tag', 'needs.release', 'check-release'):
                 self.assertNotIn(term, str(step))
-        self.assertEqual(release['needs'], ['version', 'verify'])
+        # No forecast before the release on a main push (releases.md L176-180).
+        self.assertEqual(release['needs'], ['verify'])
         self.assertEqual(release['permissions'], {'contents': 'write'})
         self.assertIn("github.event_name == 'push'", release['if'])
         self.assertIn("github.ref == 'refs/heads/main'", release['if'])
-        self.assertIn("needs.version.outputs.git-tag != ''", release['if'])
-        self.assertIn('needs.version.outputs.commit == github.sha', release['if'])
+        self.assertNotIn('needs.version', release['if'])
         self.assertNotIn('needs.build', release['if'])
         self.assertNotIn('uses', release)
         self.assertNotIn('with', release)
@@ -264,16 +264,10 @@ class DeployWorkflow(unittest.TestCase):
         self.assertEqual(
             writer['uses'],
             'Living-Proof-Labs/collaboration-guidelines/.github/actions/semantic-release@' + candidate_ref)
-        self.assertEqual(writer['with'], {
-            'token': '${{ github.token }}',
-            'expected-version': '${{ needs.version.outputs.version }}',
-            'expected-commit': '${{ needs.version.outputs.commit }}',
-        })
+        self.assertEqual(writer['with'], {'token': '${{ github.token }}'})
         for job in (jobs['verify-transport'], deploy):
             self.assertEqual(job['env']['PUBLISHER_VERSION'], '${{ needs.build.outputs.artifact-version }}')
             self.assertEqual(job['env']['PUBLISHER_SHA'], '${{ needs.build.outputs.artifact-commit }}')
-        self.assertIn('needs.version.outputs.run-id == github.run_id', release['if'])
-        self.assertIn('needs.version.outputs.run-attempt == github.run_attempt', release['if'])
         self.assertIn('needs.build.outputs.artifact-run-id == github.run_id', deploy['if'])
         self.assertIn('needs.build.outputs.artifact-attempt == github.run_attempt', deploy['if'])
         self.assertEqual(build['outputs'], {
