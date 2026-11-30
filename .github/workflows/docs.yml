@@ -148,7 +148,10 @@ jobs:
     env:
       PUBLISHER_SHA: ${{ needs.build.outputs.artifact-commit }}
       PUBLISHER_VERSION: ${{ needs.build.outputs.artifact-version }}
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    # `build` needs `release`, which pull requests skip, so require build's success explicitly.
+    if: >-
+      !cancelled() && needs.build.result == 'success' &&
+      github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
