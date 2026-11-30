@@ -78,6 +78,13 @@ class ReleaseFirstGraph(unittest.TestCase):
                                  "|| needs.version.outputs.semver-version }}",
         })
 
+    def test_pull_request_transport_still_runs_although_release_is_skipped(self):
+        # `build` needs `release`, which a pull request skips. Without a status function
+        # the skip propagates and the gate sees verify-transport skipped.
+        transport = jobs()['verify-transport']
+        self.assertTrue(transport['if'].startswith("!cancelled() && needs.build.result == 'success'"))
+        self.assertIn("github.event_name == 'pull_request'", transport['if'])
+
     def test_the_deploy_uses_the_build_made_after_the_release(self):
         deploy = jobs()['deploy']
         self.assertEqual(needs(deploy), {'version', 'build', 'release'})
