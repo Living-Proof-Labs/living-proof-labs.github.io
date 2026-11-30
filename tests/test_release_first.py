@@ -77,11 +77,10 @@ class ReleaseFirstGraph(unittest.TestCase):
                          "(github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch')")
         build = jobs()['build']
         plan = next(s for s in build['steps'] if 'check-plan' in s.get('run', ''))
-        self.assertEqual(plan['env']['PLAN_RUN_ID'],
-                         "${{ github.event_name == 'push' && github.run_id || needs.version.outputs.run-id }}")
-        self.assertEqual(plan['env']['PLAN_RUN_ATTEMPT'],
-                         "${{ github.event_name == 'push' && github.run_attempt "
-                         "|| needs.version.outputs.run-attempt }}")
+        # The plan exists only for pull requests and the workflow_dispatch replay.
+        self.assertEqual(plan['if'], "github.event_name != 'push'")
+        self.assertEqual(plan['env']['PLAN_RUN_ID'], '${{ needs.version.outputs.run-id }}')
+        self.assertIn("(github.event_name != 'push' && needs.version.result == 'success')", build['if'])
 
     def test_the_versioned_build_follows_the_release_on_a_main_push(self):
         build = jobs()['build']
