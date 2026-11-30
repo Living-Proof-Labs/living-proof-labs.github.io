@@ -93,11 +93,14 @@ Verify `build.json`, visible source identity, navigation, search and old links
 against the successful deployment before calling a change delivered.
 
 The shared read-only resolver supplies one `semver-version` and exact source
-for pull requests, main and an explicit delivery retry. All three run the same
-build, checks and artifact seal. Pull requests and ordinary no-release main
-runs cannot publish. On a release-worthy main run, the shared release writer
-receives the version and commit from the verified artifact seal. It checks out
-that commit and refuses to tag if the release plan changed while building. If
+for pull requests and an explicit delivery retry; both run the same build,
+checks and artifact seal. Main is release-first (collaboration-guidelines
+`docs/releases.md`): an unversioned `verify` runs the same `task verify` on the
+exact commit with the `development` label and seals nothing, and it gates
+`release`. A main push resolves no separate forecast before `release`; the
+shared release writer decides the version for that exact commit. Pull requests
+and ordinary no-release main runs cannot publish. Only after it published `v<version>` at that commit does `build` build and seal the
+site from the release's `version` and `commit` for `deploy`. If
 main advances while the writer is checking the branch, the writer still tags
 that sealed commit and does not update main. Main publication runs one at a
 time, so the next run plans only after that tag exists. The shared rules treat

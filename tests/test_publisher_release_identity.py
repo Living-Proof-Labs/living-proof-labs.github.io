@@ -155,7 +155,8 @@ class CommonVersionedBuild(unittest.TestCase):
                     site = work / name / 'artifact/site'
                     with patch.dict(os.environ, {'GITHUB_ACTIONS': 'true', 'GITHUB_RUN_ID': RUN,
                                                'GITHUB_RUN_ATTEMPT': '1', 'PUBLISHER_SHA': SHA,
-                                               'PUBLISHER_VERSION': version}), \
+                                               'PUBLISHER_VERSION': version,
+                                               'PUBLISHER_BUILD': ''}), \
                          patch.object(build_docs, 'STAGE', stage), patch.object(build_docs, 'SITE', site), \
                          patch.object(build_docs, 'content_identity', return_value=(content, dict(pinned))), \
                          patch.object(build_docs, 'command', side_effect=command), \

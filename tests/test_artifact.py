@@ -231,23 +231,26 @@ class DeployWorkflow(unittest.TestCase):
         prefix = 'Living-Proof-Labs/collaboration-guidelines/.github/workflows/'
         self.assertEqual(version['uses'].partition('@')[0], f'{prefix}semantic-release-candidate.yml')
         self.assertEqual(version['permissions'], {'contents': 'read'})
-        self.assertEqual(build['needs'], 'version')
+        # Release-first (#135): a main push builds from the release; other events from the plan.
+        self.assertEqual(build['needs'], ['version', 'release'])
         self.assertEqual(build['env'], {
-            'PUBLISHER_SHA': '${{ needs.version.outputs.commit }}',
-            'PUBLISHER_VERSION': '${{ needs.version.outputs.semver-version }}',
+            'PUBLISHER_SHA': "${{ github.event_name == 'push' && needs.release.outputs.commit "
+                             "|| needs.version.outputs.commit }}",
+            'PUBLISHER_VERSION': "${{ github.event_name == 'push' && needs.release.outputs.version "
+                                 "|| needs.version.outputs.semver-version }}",
         })
         self.assertTrue(any('publisher_release_identity.py check-plan' in s.get('run', '') for s in build['steps']))
         self.assertEqual(sum('root-docs task verify' in s.get('run', '') for s in build['steps']), 1)
         for step in build['steps']:
             for term in ('PUBLISHER_TAG', 'git-tag', 'needs.release', 'check-release'):
                 self.assertNotIn(term, str(step))
-        self.assertEqual(release['needs'], ['version', 'build'])
+        # No forecast before the release on a main push (releases.md L176-180).
+        self.assertEqual(release['needs'], ['verify'])
         self.assertEqual(release['permissions'], {'contents': 'write'})
         self.assertIn("github.event_name == 'push'", release['if'])
         self.assertIn("github.ref == 'refs/heads/main'", release['if'])
-        self.assertIn("needs.version.outputs.git-tag != ''", release['if'])
-        self.assertIn('needs.version.outputs.version == needs.build.outputs.artifact-version', release['if'])
-        self.assertIn('needs.version.outputs.commit == needs.build.outputs.artifact-commit', release['if'])
+        self.assertNotIn('needs.version', release['if'])
+        self.assertNotIn('needs.build', release['if'])
         self.assertNotIn('uses', release)
         self.assertNotIn('with', release)
         self.assertEqual(release['runs-on'], 'ubuntu-24.04')
@@ -261,17 +264,12 @@ class DeployWorkflow(unittest.TestCase):
         self.assertEqual(
             writer['uses'],
             'Living-Proof-Labs/collaboration-guidelines/.github/actions/semantic-release@' + candidate_ref)
-        self.assertEqual(writer['with'], {
-            'token': '${{ github.token }}',
-            'expected-version': '${{ needs.build.outputs.artifact-version }}',
-            'expected-commit': '${{ needs.build.outputs.artifact-commit }}',
-        })
+        self.assertEqual(writer['with'], {'token': '${{ github.token }}'})
         for job in (jobs['verify-transport'], deploy):
-            self.assertEqual(job['env']['PUBLISHER_VERSION'], writer['with']['expected-version'])
-            self.assertEqual(job['env']['PUBLISHER_SHA'], writer['with']['expected-commit'])
-        for job in (release, deploy):
-            self.assertIn('needs.build.outputs.artifact-run-id == github.run_id', job['if'])
-            self.assertIn('needs.build.outputs.artifact-attempt == github.run_attempt', job['if'])
+            self.assertEqual(job['env']['PUBLISHER_VERSION'], '${{ needs.build.outputs.artifact-version }}')
+            self.assertEqual(job['env']['PUBLISHER_SHA'], '${{ needs.build.outputs.artifact-commit }}')
+        self.assertIn('needs.build.outputs.artifact-run-id == github.run_id', deploy['if'])
+        self.assertIn('needs.build.outputs.artifact-attempt == github.run_attempt', deploy['if'])
         self.assertEqual(build['outputs'], {
             'artifact-version': '${{ steps.seal.outputs.version }}',
             'artifact-commit': '${{ steps.seal.outputs.commit }}',

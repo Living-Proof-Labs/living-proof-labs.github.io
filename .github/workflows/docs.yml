@@ -22,21 +22,72 @@ concurrency:
   cancel-in-progress: false
 jobs:
   version:
+    # No forecast on a main push (collaboration-guidelines docs/releases.md L176-180).
+    # Pull requests and the workflow_dispatch retry of an existing tag still plan here.
+    if: >-
+      (github.event_name == 'pull_request' && github.base_ref == 'main') ||
+      (github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch')
     permissions:
       contents: read
     uses: Living-Proof-Labs/collaboration-guidelines/.github/workflows/semantic-release-candidate.yml@v9.12.0
     with:
       replay-tag: ${{ inputs.release_tag || '' }}
+  # Release-first (#135), collaboration-guidelines docs/releases.md L99-103:
+  # verification gates `release`. On a main push this unversioned check of the exact
+  # commit runs the same `task verify` with the development label and seals nothing.
+  verify:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      PUBLISHER_SHA: ${{ github.sha }}
+      PUBLISHER_BUILD: development
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Acquire and verify the reviewed content source
+        env:
+          # github.token with the workflow's existing contents: read. Named so
+          # git and gh do not present it to a config-derived CONTENT_URL.
+          DOCS_SOURCE_TOKEN: ${{ github.token }}
+        run: |
+          python3 tools/fetch_content.py
+          python3 tools/check_content_pin.py .content
+      - name: Fetch the pinned docs brand and check its tag and sha256
+        run: python3 tools/fetch_brand.py
+      - name: Build locked documentation environment
+        run: docker build --target development -t root-docs .
+      - name: Verify this main commit unversioned, without network access
+        run: |
+          docker run --rm --network none --user "$(id -u):$(id -g)" \
+            -e GITHUB_ACTIONS=true -e GITHUB_RUN_ID -e GITHUB_RUN_ATTEMPT \
+            -e PUBLISHER_SHA -e PUBLISHER_BUILD \
+            -v "$PWD:/workspace" root-docs task verify
+  # Pull requests and the workflow_dispatch retry build from `version`. A main push
+  # builds only after `release` published v<version> at github.sha, from its outputs.
   build:
-    needs: version
+    needs: [version, release]
+    if: >-
+      !cancelled() &&
+      ((github.event_name != 'push' && needs.version.result == 'success') ||
+       (github.event_name == 'push' &&
+        needs.release.result == 'success' &&
+        needs.release.outputs.published == 'true' &&
+        needs.release.outputs.version != '' &&
+        needs.release.outputs.git-tag == format('v{0}', needs.release.outputs.version) &&
+        needs.release.outputs.commit == github.sha))
     outputs:
       artifact-version: ${{ steps.seal.outputs.version }}
       artifact-commit: ${{ steps.seal.outputs.commit }}
       artifact-run-id: ${{ steps.seal.outputs.run-id }}
       artifact-attempt: ${{ steps.seal.outputs.attempt }}
     env:
-      PUBLISHER_SHA: ${{ needs.version.outputs.commit }}
-      PUBLISHER_VERSION: ${{ needs.version.outputs.semver-version }}
+      PUBLISHER_SHA: ${{ github.event_name == 'push' && needs.release.outputs.commit || needs.version.outputs.commit }}
+      PUBLISHER_VERSION: ${{ github.event_name == 'push' && needs.release.outputs.version || needs.version.outputs.semver-version }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -45,6 +96,8 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Require the exact shared version plan for this build attempt
+        # Pull requests and the workflow_dispatch replay only; a main push builds from `release`.
+        if: github.event_name != 'push'
         env:
           EXPECTED_PUBLISHER_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           PLAN_RUN_ID: ${{ needs.version.outputs.run-id }}
@@ -103,7 +156,10 @@ jobs:
     env:
       PUBLISHER_SHA: ${{ needs.build.outputs.artifact-commit }}
       PUBLISHER_VERSION: ${{ needs.build.outputs.artifact-version }}
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    # `build` needs `release`, which pull requests skip, so require build's success explicitly.
+    if: >-
+      !cancelled() && needs.build.result == 'success' &&
+      github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
@@ -143,13 +199,13 @@ jobs:
     # Only the skips listed per event in ALLOWED_SKIPS pass; every other job must succeed.
     # Adding a verification job to this workflow requires adding it to `needs` here.
     if: always()
-    needs: [version, build, verify-transport]
+    needs: [version, verify, build, verify-transport]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions: {}
     env:
       NEEDS_JSON: ${{ toJSON(needs) }}
-      ALLOWED_SKIPS: '{"push": ["verify-transport"], "workflow_dispatch": ["verify-transport"], "merge_group": ["version", "build", "verify-transport"]}'
+      ALLOWED_SKIPS: '{"pull_request": ["verify"], "push": ["version", "build", "verify-transport"], "workflow_dispatch": ["verify", "verify-transport"], "merge_group": ["version", "verify", "build", "verify-transport"]}'
     steps:
       - name: Require complete successful verification evidence
         run: |
@@ -176,14 +232,11 @@ jobs:
           print("All verification jobs passed: " + ", ".join(sorted(needs)))
           PYTHON
   release:
-    needs: [version, build]
+    # Release-first (#135): `verify` gates the release; the versioned build follows it.
+    needs: [verify]
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main' &&
-      needs.version.outputs.git-tag != '' &&
-      needs.version.outputs.version == needs.build.outputs.artifact-version &&
-      needs.version.outputs.commit == needs.build.outputs.artifact-commit &&
-      needs.build.outputs.artifact-run-id == github.run_id &&
-      needs.build.outputs.artifact-attempt == github.run_attempt &&
+      needs.verify.result == 'success' &&
       (vars.RELEASES_ENABLED == '' || vars.RELEASES_ENABLED == 'true')
     runs-on: ubuntu-24.04
     permissions:
@@ -226,18 +279,21 @@ jobs:
         id: release
         with:
           token: ${{ github.token }}
-          expected-version: ${{ needs.build.outputs.artifact-version }}
-          expected-commit: ${{ needs.build.outputs.artifact-commit }}
   deploy:
     needs: [version, build, release]
     if: >-
-      !cancelled() && github.ref == 'refs/heads/main' &&
-      needs.version.result == 'success' && needs.build.result == 'success' &&
+      !cancelled() && github.ref == 'refs/heads/main' && needs.build.result == 'success' &&
       needs.build.outputs.artifact-run-id == github.run_id &&
       needs.build.outputs.artifact-attempt == github.run_attempt &&
       ((github.event_name == 'push' && needs.release.result == 'success' &&
-        needs.release.outputs.published == 'true') ||
-       (github.event_name == 'workflow_dispatch' && inputs.release_tag != ''))
+        needs.release.outputs.published == 'true' &&
+        needs.release.outputs.version != '' &&
+        needs.release.outputs.git-tag == format('v{0}', needs.release.outputs.version) &&
+        needs.release.outputs.commit == github.sha &&
+        needs.build.outputs.artifact-version == needs.release.outputs.version &&
+        needs.build.outputs.artifact-commit == needs.release.outputs.commit) ||
+       (github.event_name == 'workflow_dispatch' && inputs.release_tag != '' &&
+        needs.version.result == 'success'))
     env:
       PUBLISHER_SHA: ${{ needs.build.outputs.artifact-commit }}
       PUBLISHER_VERSION: ${{ needs.build.outputs.artifact-version }}

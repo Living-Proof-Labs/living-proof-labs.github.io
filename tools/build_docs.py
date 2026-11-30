@@ -228,7 +228,17 @@ def main():
     publisher_repo_url = f'https://github.com/{PUBLISHER}'
     publisher_url = f'{publisher_repo_url}/tree/{sha}'
     publisher_version = os.environ.get('PUBLISHER_VERSION', '')
-    if publisher_version or os.environ.get('GITHUB_ACTIONS') == 'true':
+    # PUBLISHER_BUILD=development: the unversioned main verify before the release (#135).
+    # It is labelled development, records no version and is never sealed.
+    build_mode = os.environ.get('PUBLISHER_BUILD', '')
+    if build_mode not in {'', 'development'}:
+        raise SystemExit(f'Unknown PUBLISHER_BUILD {build_mode!r}; expected development or unset')
+    if build_mode and publisher_version:
+        raise SystemExit('A development build must not carry PUBLISHER_VERSION')
+    if build_mode and os.environ.get('GITHUB_ACTIONS') == 'true':
+        if sha != os.environ.get('PUBLISHER_SHA') or dirty:
+            raise SystemExit('Development verification requires the exact clean publisher commit')
+    elif publisher_version or os.environ.get('GITHUB_ACTIONS') == 'true':
         validate_version(publisher_version)
         if sha != os.environ.get('PUBLISHER_SHA') or dirty:
             raise SystemExit('Shared build version requires the exact clean publisher commit')
