@@ -29,7 +29,7 @@ jobs:
       (github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch')
     permissions:
       contents: read
-    uses: Living-Proof-Labs/collaboration-guidelines/.github/workflows/semantic-release-candidate.yml@v9.12.0
+    uses: Living-Proof-Labs/collaboration-guidelines/.github/workflows/semantic-release-candidate.yml@v9.21.0
     with:
       replay-tag: ${{ inputs.release_tag || '' }}
   # Release-first (#135), collaboration-guidelines docs/releases.md L99-103:
@@ -275,7 +275,7 @@ jobs:
           cp tools/release_git "$dir/git"
           chmod 0755 "$dir/git"
           echo "$dir" >> "$GITHUB_PATH"
-      - uses: Living-Proof-Labs/collaboration-guidelines/.github/actions/semantic-release@v9.12.0
+      - uses: Living-Proof-Labs/collaboration-guidelines/.github/actions/semantic-release@v9.21.0
         id: release
         with:
           token: ${{ github.token }}
