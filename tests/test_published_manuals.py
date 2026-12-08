@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The built homepage lists the verification-reports-action manual as published.
+"""The built homepage directory matches the pinned .github content.
 
-Run after task build, as task verify does. This replaces the hand check "open
-https://docs.livingprooflabs.com/index.html#published-manuals and look for the manual"
-for the pinned content: the page is read from the built artifact, so a pin that
-loses the entry fails here instead of after deployment. The deployed site itself
-is checked by .github's live manual check.
+Run after task build, as task verify does. The page is read from the built
+artifact, so a pin that loses or reverts a directory entry fails here instead of
+after deployment. The deployed site itself is checked by .github's live manual check.
+
+From .github v1.9.1 (Living-Proof-Labs/.github#239) the archived
+verification-reports-action is no longer listed, and each new repository without
+a published manual links its manual tracking issue instead of "Not yet published".
 """
 import html
 import json
@@ -15,8 +17,19 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SITE = ROOT / 'artifacts/site'
-MANUAL = 'https://docs.livingprooflabs.com/verification-reports-action/'
-REPOSITORY = 'https://github.com/Living-Proof-Labs/verification-reports-action'
+ARCHIVED = 'verification-reports-action'
+PLANNED = {
+    'livingproof-verifier': 24,
+    'livingproof-reporter': 18,
+    'livingproof-results': 33,
+    'livingproof-results-github-actions': 18,
+    'verify-action': 6,
+    'report-action': 5,
+    'release-action': 16,
+    'pypi-action': 3,
+    'livingproof-robot': 10,
+    'livingproof-sim': 7,
+}
 
 
 def rows(page):
@@ -38,17 +51,19 @@ class PublishedManuals(unittest.TestCase):
             raise AssertionError('Missing index.html; run task build and check the content manifest')
         cls.rows = rows(index.read_text())
 
-    def test_the_action_row_links_its_repository_and_published_manual(self):
-        matching = [(cells, hrefs) for cells, hrefs in self.rows
-                    if cells[0] == 'Verification reports action']
-        self.assertEqual(len(matching), 1, 'the action must be listed exactly once')
-        cells, hrefs = matching[0]
-        self.assertEqual(hrefs, [REPOSITORY, MANUAL])
-        self.assertEqual(cells[-1], 'Manual')
+    def test_the_archived_action_is_not_listed(self):
+        for cells, hrefs in self.rows:
+            self.assertNotIn(ARCHIVED, ' '.join(cells + hrefs))
 
-    def test_the_action_is_not_listed_as_unpublished(self):
-        for cells, _ in self.rows:
-            if 'verification-reports-action' in ' '.join(cells) or cells[0] == 'Verification reports action':
+    def test_new_repositories_link_their_manual_tracking_issue(self):
+        for repository, number in PLANNED.items():
+            with self.subTest(repository=repository):
+                source = f'https://github.com/Living-Proof-Labs/{repository}'
+                matching = [(cells, hrefs) for cells, hrefs in self.rows if source in hrefs]
+                self.assertEqual(len(matching), 1, 'the repository must be listed exactly once')
+                cells, hrefs = matching[0]
+                self.assertEqual(hrefs, [source, f'{source}/issues/{number}'])
+                self.assertEqual(cells[-1], f'Planned (#{number})')
                 self.assertNotIn('Not yet published', cells)
 
     def test_the_pinned_content_is_the_reviewed_documentation_payload(self):
