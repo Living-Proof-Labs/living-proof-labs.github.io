@@ -16,9 +16,9 @@ change it there, not here. Search covers only the
 published root pages, not other repositories' manuals.
 
 `content.lock.json` is a reviewed `documentation-v1` pin of protected
-`.github` main `de5b821130ef1b68948fb6fd56eedac03895a069` (release v1.6.1, the merge of
-Living-Proof-Labs/.github#201, which adds the Run Integrity checks and terms section
-for Living-Proof-Labs/.github#196), and the SHA-256 of that documentation payload. The
+`.github` main `00378b0722afff2282b1e5244e5e1fbd44999a61` (release v1.9.1, the merge of
+Living-Proof-Labs/.github#239, which drops archived repository links and links each
+unpublished manual's tracking issue), and the SHA-256 of that documentation payload. The
 publisher acquires those docs through the canonical GitHub API. The strict
 settings audit is not an input to this pin, and this lock does not publish an
 operational `.github` release. A later protected-main commit needs its own
