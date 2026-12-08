@@ -23,8 +23,6 @@ PLANNED = {
     'livingproof-reporter': 18,
     'livingproof-results': 33,
     'livingproof-results-github-actions': 18,
-    'verify-action': 6,
-    'report-action': 5,
     'release-action': 16,
     'pypi-action': 3,
     'livingproof-robot': 10,
@@ -65,6 +63,30 @@ class PublishedManuals(unittest.TestCase):
                 self.assertEqual(hrefs, [source, f'{source}/issues/{number}'])
                 self.assertEqual(cells[-1], f'Planned (#{number})')
                 self.assertNotIn('Not yet published', cells)
+
+    def test_homepage_lists_the_verification_report(self):
+        url = 'https://docs.livingprooflabs.com/livingproof/verification-report/'
+        source = 'https://github.com/Living-Proof-Labs/livingproof'
+        matching = [(cells, hrefs) for cells, hrefs in self.rows if source in hrefs]
+        self.assertEqual(len(matching), 1, 'livingproof must be listed exactly once')
+        cells, hrefs = matching[0]
+        self.assertIn(url, hrefs)
+        self.assertIn('Integrated verification report (mock run)', cells[-1])
+
+    def test_verify_and_report_actions_link_their_published_manuals(self):
+        manuals = {
+            'verify-action': 'https://docs.livingprooflabs.com/verify-action/',
+            'report-action': 'https://docs.livingprooflabs.com/report-action/',
+        }
+        for repository, manual in manuals.items():
+            with self.subTest(repository=repository):
+                source = f'https://github.com/Living-Proof-Labs/{repository}'
+                matching = [(cells, hrefs) for cells, hrefs in self.rows if source in hrefs]
+                self.assertEqual(len(matching), 1, 'the repository must be listed exactly once')
+                cells, hrefs = matching[0]
+                self.assertEqual(hrefs, [source, manual])
+                self.assertEqual(cells[-1], 'Manual')
+                self.assertNotIn('Planned', cells[-1])
 
     def test_the_pinned_content_is_the_reviewed_documentation_payload(self):
         identity = json.loads((SITE / 'build.json').read_text())

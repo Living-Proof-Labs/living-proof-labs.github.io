@@ -196,6 +196,30 @@ class DocumentationPayload(unittest.TestCase):
         with self.assertRaises(ValueError):
             payload_manifest(COMMIT, blobs)
 
+    def test_one_repository_may_publish_distinct_manuals(self):
+        _, blobs = fixture()
+        def manual(url):
+            return {'repository': 'livingproof', 'title': 'LivingProof', 'url': url,
+                    'scope': 'Commands'}
+        directory = {'schema_version': 1, 'manuals': [
+            manual('https://docs.livingprooflabs.com/livingproof/'),
+            manual('https://docs.livingprooflabs.com/livingproof/verification-report/'),
+        ], 'projects': []}
+        blobs['docs/directory.json'] = ('100644', json.dumps(directory).encode())
+        verify_payload(pin(blobs), blobs)
+        directory['manuals'].append(manual('https://docs.livingprooflabs.com/livingproof/'))
+        blobs['docs/directory.json'] = ('100644', json.dumps(directory).encode())
+        with self.assertRaisesRegex(ValueError, 'duplicate directory repository'):
+            payload_manifest(COMMIT, blobs)
+        directory['manuals'] = directory['manuals'][:1]
+        directory['projects'] = [
+            {'repository': 'livingproof', 'title': 'LivingProof', 'summary': 'Commands'},
+            {'repository': 'livingproof', 'title': 'Again', 'summary': 'Commands'},
+        ]
+        blobs['docs/directory.json'] = ('100644', json.dumps(directory).encode())
+        with self.assertRaisesRegex(ValueError, 'duplicate directory repository'):
+            payload_manifest(COMMIT, blobs)
+
     def test_resource_limits_fail_closed(self):
         _, blobs = fixture()
         for setting, value in [('MAX_FILES', 2), ('MAX_TEXT_BYTES', 1),

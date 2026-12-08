@@ -169,9 +169,13 @@ def validate_directory(directory):
             require(all(text(row[key]) and not any(char in row[key] for char in '<>[]')
                         for key in keys), 'unsafe directory text')
             name = row['repository']
-            require((name == '.github' or re.fullmatch(r'[a-z0-9][a-z0-9.-]*', name) is not None)
-                    and name not in names, 'invalid or duplicate directory repository')
-            names.add(name)
+            require(name == '.github' or re.fullmatch(r'[a-z0-9][a-z0-9.-]*', name) is not None,
+                    'invalid or duplicate directory repository')
+            # One repository can publish more than one manual when the URLs differ.
+            # Projects stay one row per repository. A repeated manual URL still fails.
+            identity = (name, row['url']) if category == 'manuals' else name
+            require(identity not in names, 'invalid or duplicate directory repository')
+            names.add(identity)
             if 'documentation' in row:
                 document = row['documentation']
                 require(isinstance(document, dict) and {'label'} <= set(document) <= {'label', 'url'}
