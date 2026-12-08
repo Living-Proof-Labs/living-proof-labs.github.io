@@ -5,6 +5,7 @@ It also verifies that build_docs refuses a content.lock.json pointing at a branc
 and refuses CI publication if the checkout lacks a matching release tag.
 """
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -40,8 +41,8 @@ def make_content_repo(repo, *, tag='v1.0.0', tag_on_branch_only=False):
     return commit
 
 
-REVIEWED_SOURCE = '00378b0722afff2282b1e5244e5e1fbd44999a61'
-REVIEWED_DIGEST = 'e518397aaf7566d7a3bd8387601d09ba5814af5fd4e46bf7c5793fad47025e88'
+REVIEWED_SOURCE = '5ba9b2decca58c0e09f34013b57de07aedf5422b'
+REVIEWED_DIGEST = 'f185ce9d7881a74ff2ab2119e3e40602e59b2154e3d8cfa1e78d16425c804ab2'
 
 
 class CommittedLock(unittest.TestCase):
@@ -63,6 +64,30 @@ class CommittedLock(unittest.TestCase):
             'manifest_sha256': REVIEWED_DIGEST,
         })
         self.assertNotIn('tag', lock)
+
+    def test_lock_digest_matches_the_payload_manifest_for_the_pinned_commit(self):
+        """The committed digest is what payload_manifest computes for the acquired pin.
+
+        task content writes that projection before task test. Replacing the digest,
+        or the commit, without a matching payload fails here.
+        """
+        from docs_payload import payload_manifest
+        from docs_source import MANIFEST, RECEIPT
+
+        lock = json.loads((ROOT / 'content.lock.json').read_text())
+        projection = ROOT / '.content'
+        self.assertTrue(projection.is_dir(), 'missing .content; run task content')
+        blobs = {}
+        for path in sorted(projection.rglob('*')):
+            if not path.is_file() or path.is_symlink():
+                continue
+            relative = path.relative_to(projection).as_posix()
+            if relative in {MANIFEST, RECEIPT}:
+                continue
+            blobs[relative] = ('100644', path.read_bytes())
+        manifest = payload_manifest(lock['commit'], blobs)
+        self.assertEqual(hashlib.sha256(manifest).hexdigest(), lock['manifest_sha256'])
+        self.assertEqual(lock['commit'], REVIEWED_SOURCE)
 
 
 class PinReachability(unittest.TestCase):
