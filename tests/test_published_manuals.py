@@ -72,6 +72,17 @@ class PublishedManuals(unittest.TestCase):
         self.assertEqual(identity['content']['commit'], lock['commit'])
         self.assertEqual(identity['content']['manifest_sha256'], lock['manifest_sha256'])
 
+    def test_homepage_drops_the_stale_live_report_sentence(self):
+        # .github#248 replaced the longer sentence with the shorter one.
+        stale = 'Current results are on the live report linked under the video.'
+        current = ('One recorded comparison shows that loop on a single date: '
+                   'the same hallway, two controllers, measured together. '
+                   'The caption dates the recording.')
+        page = (SITE / 'index.html').read_text()
+        text = ' '.join(html.unescape(re.sub(r'<[^>]+>', ' ', page)).split())
+        self.assertIn(current, text)
+        self.assertNotIn(stale, text)
+
 
 if __name__ == '__main__':
     unittest.main()
