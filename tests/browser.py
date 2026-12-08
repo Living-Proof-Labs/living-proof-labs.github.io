@@ -367,8 +367,9 @@ class BrowserTests(unittest.TestCase):
         }'''), {'autoplay': False, 'controls': True, 'playsinline': True, 'defaultTrack': True, 'videos': 1})
         expect(self.page.locator('#g1-comparison-caption')).to_contain_text(
             'Snapshot recorded 1 Nov 2026, spec v1.5.0.')
-        expect(self.page.locator('#g1-comparison-caption a')).to_have_attribute(
-            'href', 'https://docs.livingprooflabs.com/livingproof-verification/')
+        # .github#239 dropped the caption link to the archived livingproof-verification site.
+        expect(self.page.locator('#g1-comparison-caption a')).to_have_count(0)
+        expect(self.page.locator('a[href*="livingproof-verification"]')).to_have_count(0)
         expect(self.page.locator('#g1-comparison-limit')).to_contain_text(caveat)
         expect(self.page.locator('video a[href="media/g1-comparison.mp4"]')).to_have_count(1)
         poster = self.page.evaluate('''async () => {
