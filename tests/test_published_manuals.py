@@ -27,6 +27,7 @@ PLANNED = {
     'pypi-action': 3,
     'livingproof-robot': 10,
     'livingproof-sim': 7,
+    'livingproof-health': 5,
 }
 
 
@@ -64,13 +65,17 @@ class PublishedManuals(unittest.TestCase):
                 self.assertEqual(cells[-1], f'Planned (#{number})')
                 self.assertNotIn('Not yet published', cells)
 
-    def test_homepage_lists_the_verification_report(self):
-        url = 'https://docs.livingprooflabs.com/livingproof/verification-report/'
+    def test_homepage_lists_published_manual_and_verification_report(self):
+        manual_url = 'https://docs.livingprooflabs.com/livingproof/'
+        report_url = 'https://docs.livingprooflabs.com/livingproof/verification-report/'
         source = 'https://github.com/Living-Proof-Labs/livingproof'
         matching = [(cells, hrefs) for cells, hrefs in self.rows if source in hrefs]
         self.assertEqual(len(matching), 1, 'livingproof must be listed exactly once')
         cells, hrefs = matching[0]
-        self.assertIn(url, hrefs)
+        self.assertIn(manual_url, hrefs)
+        self.assertIn('Manual', cells[-1])
+        self.assertNotIn('Not yet published', cells[-1])
+        self.assertIn(report_url, hrefs)
         self.assertIn('Integrated verification report (mock run)', cells[-1])
 
     def test_verify_and_report_actions_link_their_published_manuals(self):
