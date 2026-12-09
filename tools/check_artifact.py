@@ -28,7 +28,7 @@ def check_docs_identity(content):
     require(content.get('mode') == MODE and content.get('repository') == REPOSITORY,
             'unexpected documentation source')
     require(hex_digest(content.get('commit'), 40) and content.get('commit') == content.get('locked_commit')
-            and content.get('tag') is None and content.get('locked_tag') is None
+            and content.get('tag') == content.get('locked_tag')
             and content.get('pinned') is True and content.get('dirty') is False,
             'invalid documentation identity')
     manifest = content.get('manifest', {})
@@ -65,6 +65,7 @@ def check_identity(identity, lock, publisher_sha, run_id, run_attempt='1'):
             and content.get('locked_commit') == lock['commit'], 'artifact content differs from reviewed lock')
     if lock.get('mode') == MODE:
         check_docs_identity(content)
+        require(content.get('tag') == lock.get('release_tag'), 'artifact source release differs from lock')
         require(content['manifest_sha256'] == lock['manifest_sha256'], 'artifact uses another payload')
     else:
         require('mode' not in content and content.get('tag') == lock['tag']

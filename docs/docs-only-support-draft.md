@@ -2,19 +2,17 @@
 # Documentation-only source mode
 
 This support route implements [.github #152](https://github.com/Living-Proof-Labs/.github/issues/152).
-The committed production lock is `documentation-v1` for protected `.github` main
-`5ee53121d9ce5b8e730797f3970880da334a0820` (release tag v1.2.2 resolves to that
-same commit). The strict settings audit still runs in `.github` and is not an
-input to this lock. Tag mode remains available and is not a fallback from a
-failed documentation check. This lock does not publish an operational release.
+The production revision is recorded in [content.lock.json](../content.lock.json).
+A `documentation-v1` lock requires `mode`, `repository`, `commit` and
+`manifest_sha256`. The repository is fixed to `Living-Proof-Labs/.github`.
+An optional `release_tag` names an immutable, published stable release. During
+acquisition and pin verification its tag must resolve to the locked commit.
+The exact protected-main documentation checks and payload digest are required
+for every documentation lock. The strict settings audit runs separately.
 
-The explicit `documentation-v1` lock has exactly `mode`, `repository`, `commit`
-and `manifest_sha256`. The repository is fixed to `Living-Proof-Labs/.github`;
-commit and digest require full lowercase hex values. There is no fallback from a
-failed tag check to this mode. Existing `repository`, `tag`, `commit` locks keep
-their release-tag checks and Renovate `github-tags` handling unchanged. Renovate
-does not match the docs-only schema; its future update policy requires separate
-review rather than silently switching to branch tracking.
+Existing `repository`, `tag`, `commit` locks retain their own release-tag checks.
+Renovate's two-field update applies to those legacy locks. A documentation
+refresh also needs a new manifest digest, even when only the source commit changes.
 
 ## Propose and review a source revision
 
@@ -22,7 +20,7 @@ Inside the prepared repository Docker environment, with network access for this
 acquisition step only:
 
 ```sh
-python3 tools/docs_source.py FULL_SOURCE_COMMIT > artifacts/docs-source-candidate.json
+python3 tools/docs_source.py SOURCE_COMMIT_OR_RELEASE_TAG > artifacts/docs-source-candidate.json
 ```
 
 This prints proposed lock, canonical manifest and API evidence; it does not edit

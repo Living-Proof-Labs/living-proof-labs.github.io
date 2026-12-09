@@ -69,6 +69,28 @@ class TrustedSource(unittest.TestCase):
                 with mock.patch.dict(os.environ, {name: 'other'}), self.assertRaisesRegex(ValueError, 'overrides'):
                     acquire(pin(blobs), Path(directory) / 'content', get)
 
+    def test_release_proposal_and_acquisition_bind_tag_commit_and_payload(self):
+        _, blobs = fixture()
+        get, objects = api_fixture(blobs, evidence())
+        tag = 'v1.2.3'
+        release = {'tag_name': tag, 'immutable': True, 'draft': False, 'prerelease': False,
+                   'published_at': '2026-12-09T00:00:00Z'}
+        objects[PREFIX + '/releases/tags/' + tag] = release
+        target = {'type': 'commit', 'sha': COMMIT}
+        objects[PREFIX + '/git/ref/tags/' + tag] = {'ref': 'refs/tags/' + tag, 'object': target}
+        lock = candidate(tag, get)['proposed_lock']
+        self.assertEqual(lock, dict(pin(blobs), release_tag=tag))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'content'
+            acquire(lock, path, get)
+            self.assertEqual(projection_identity(lock, path)['tag'], tag)
+            target['sha'] = 'a' * 40 if COMMIT != 'a' * 40 else 'b' * 40
+            with self.assertRaisesRegex(ValueError, 'commit mismatch'):
+                acquire(lock, path.parent / 'other', get)
+            release['immutable'] = False
+            with self.assertRaisesRegex(ValueError, 'immutable'):
+                candidate(tag, get)
+
     def test_public_request_count_keeps_three_fresh_evidence_reads(self):
         _, blobs = fixture()
         for number in range(10):

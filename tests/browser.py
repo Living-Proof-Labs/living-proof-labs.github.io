@@ -464,6 +464,15 @@ class BrowserTests(unittest.TestCase):
         expect(self.page.locator('article table').first.locator('tbody tr')).to_have_count(tasks)
         self._assert_clean_identity_footer(build)
         self.assertIn('current scope', self.page.locator('article').inner_text().lower())
+        if build['content'].get('tag'):
+            content = build['content']
+            release_url = f"https://github.com/{content['repository']}/releases/tag/{content['tag']}"
+            expect(self.page.locator('.docs-identity').get_by_role(
+                'link', name=content['tag'], exact=True)).to_have_attribute('href', release_url)
+            self.page.goto(self.base + '/source.html')
+            row = self.page.get_by_role('row').filter(has_text='Content (authored)')
+            expect(row.get_by_role('link', name=content['tag'], exact=True)).to_have_attribute('href', release_url)
+            self.assertNotIn(content['commit'], row.inner_text())
         self.page.goto(self.base + '/tasks.html')
         self._assert_clean_identity_footer(build)
         for name in ('setup', 'build', 'check', 'test', 'verify'):

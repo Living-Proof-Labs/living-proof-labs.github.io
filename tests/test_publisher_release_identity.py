@@ -41,7 +41,7 @@ def documentation_receipt(lock):
     }
     manifest = json.loads((ROOT / 'tests/fixtures/documentation-v1-manifest.json').read_text())
     content = {'mode': lock['mode'], 'repository': lock['repository'], 'commit': lock['commit'],
-               'locked_commit': lock['commit'], 'tag': None, 'locked_tag': None,
+               'locked_commit': lock['commit'], 'tag': lock.get('release_tag'), 'locked_tag': lock.get('release_tag'),
                'manifest_sha256': lock['manifest_sha256'], 'manifest': manifest,
                'source_checks': verify_evidence(lock['commit'], evidence),
                'pinned': True, 'dirty': False}
