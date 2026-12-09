@@ -19,7 +19,12 @@ Search covers only the published root pages.
 publisher acquires those docs through the canonical GitHub API. The strict
 settings audit is not an input to this pin, and this lock does not publish an
 operational `.github` release. A later protected-main commit needs its own
-reviewed lock. Renovate's release-tag pattern does not match this schema.
+reviewed lock. To prepare a release-backed pin, run
+`python3 tools/docs_source.py vX.Y.Z`. Review its proposed lock and manifest
+together, refresh the reviewed test fixture, then run `task content`,
+`task content:pin` and `task verify` in a fresh checkout. The publisher verifies
+the immutable release and resolves its tag to the locked commit before rendering.
+Automatic refresh of the documentation manifest is tracked in #157.
 Tag mode remains implemented for a lock that still names `repository`, `tag`,
 and `commit`; it is not a fallback when documentation checks fail.
 See [the docs-only source contract](docs/docs-only-support-draft.md).

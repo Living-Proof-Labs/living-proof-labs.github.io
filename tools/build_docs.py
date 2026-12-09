@@ -293,15 +293,15 @@ def main():
     (source / 'build.json').write_text(json.dumps(provenance, indent=2) + '\n')
     content_rev = (
         f'[`{content["tag"]}`]({content_url}/releases/tag/{content["tag"]}) '
-        f'([`{content["commit"]}`]({content_url}/tree/{content["commit"]}))'
+        f'([commit `{content["commit"][:12]}`]({content_url}/tree/{content["commit"]}))'
         if content.get('tag') else
-        f'[`{content["commit"]}`]({content_url}/tree/{content["commit"]})'
+        f'[commit `{content["commit"][:12]}`]({content_url}/tree/{content["commit"]})'
     )
     publisher_rev = (
         f'[`{publisher_tag}`]({publisher_repo_url}/releases/tag/{publisher_tag}) '
-        f'([`{sha}`]({publisher_url}))'
+        f'([commit `{sha[:12]}`]({publisher_url}))'
         if publisher_tag else
-        f'[`{sha}`]({publisher_url})'
+        f'[commit `{sha[:12]}`]({publisher_url})'
     )
     source_checks = content.get('source_checks')
     docs_evidence = (f'Documentation payload SHA-256: `{content["manifest_sha256"]}`. '
@@ -344,10 +344,9 @@ evidence remain independent.
         here = f'{up}/' if up != '.' else ''
         origin = next((src for src, dest in pages.items() if dest == rel), None)
         page_source = blob + origin if origin else publisher_url
-        content_href = page_source if origin else (
-            f'{content_url}/releases/tag/{content["tag"]}'
-            if content.get('tag') else f'{content_url}/tree/{content["commit"]}'
-        )
+        content_href = page_source if origin else f'{content_url}/tree/{content["commit"]}'
+        if content.get('tag'):
+            content_href = f'{content_url}/releases/tag/{content["tag"]}'
         publisher_href = (
             f'{publisher_repo_url}/releases/tag/{publisher_tag}'
             if publisher_tag else publisher_url

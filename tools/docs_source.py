@@ -222,6 +222,27 @@ def fetch_blobs(commit, get=api):
     return blobs
 
 
+def release_commit(tag, get=api):
+    from check_content_pin import TAG_PATTERN
+    require(isinstance(tag, str) and TAG_PATTERN.fullmatch(tag), 'invalid stable source release tag')
+    release = get(PREFIX + '/releases/tags/' + tag)
+    require(release.get('tag_name') == tag and release.get('immutable') is True
+            and release.get('draft') is False and release.get('prerelease') is False
+            and release.get('published_at'), 'expected a published immutable source release')
+    ref = get(PREFIX + '/git/ref/tags/' + tag)
+    require(ref.get('ref') == 'refs/tags/' + tag, 'unexpected release ref')
+    obj = ref['object']
+    if obj.get('type') == 'tag' and hex_digest(obj.get('sha'), 40):
+        obj = get(PREFIX + '/git/tags/' + obj['sha'])['object']
+    require(obj.get('type') == 'commit' and hex_digest(obj.get('sha'), 40), 'invalid release target')
+    return obj['sha']
+
+
+def verify_release(lock, get=api):
+    if 'release_tag' in lock:
+        require(release_commit(lock['release_tag'], get) == lock['commit'], 'source release commit mismatch')
+
+
 def acquire(lock, target, get=api):
     validate_lock(lock)
     require(not os.environ.get('CONTENT_URL') and not os.environ.get('CONTENT_MAIN_REF'),
@@ -230,6 +251,7 @@ def acquire(lock, target, get=api):
     require(not target.exists() and not target.is_symlink(),
             'documentation projection already exists; select a new empty destination')
     evidence = source_evidence(lock['commit'], get)
+    verify_release(lock, get)
     blobs = fetch_blobs(lock['commit'], get)
     manifest = verify_payload(lock, blobs)
     # Recheck after payload retrieval: fail on a newly started attempt or run.
@@ -276,21 +298,25 @@ def projection_identity(lock, target):
     require(set(receipt) == {'lock', 'evidence'} and receipt['lock'] == lock, 'receipt lock mismatch')
     checks = verify_evidence(lock['commit'], receipt['evidence'])
     return {'mode': MODE, 'repository': REPOSITORY, 'commit': lock['commit'],
-            'locked_commit': lock['commit'], 'tag': None, 'locked_tag': None,
+            'locked_commit': lock['commit'], 'tag': lock.get('release_tag'), 'locked_tag': lock.get('release_tag'),
             'manifest_sha256': lock['manifest_sha256'], 'manifest': json.loads(manifest),
             'source_checks': checks, 'pinned': True, 'dirty': False}
 
 
-def candidate(commit, get=api):
+def candidate(ref, get=api):
     """Produce review material only; never update the lock or publication state."""
+    tag = None if hex_digest(ref, 40) else ref
+    commit = release_commit(tag, get) if tag else ref
     evidence = source_evidence(commit, get)
     manifest = payload_manifest(commit, fetch_blobs(commit, get))
     require(source_evidence(commit, get) == evidence, 'source evidence changed during acquisition')
     lock = {'mode': MODE, 'repository': REPOSITORY, 'commit': commit,
             'manifest_sha256': hashlib.sha256(manifest).hexdigest()}
+    if tag:
+        lock['release_tag'] = tag
     return {'proposed_lock': lock, 'manifest': json.loads(manifest), 'evidence': evidence}
 
 
 if __name__ == '__main__':
-    require(len(sys.argv) == 2, 'usage: docs_source.py FULL_SOURCE_COMMIT (prints review material only)')
+    require(len(sys.argv) == 2, 'usage: docs_source.py SOURCE_COMMIT_OR_RELEASE_TAG (prints review material only)')
     print(json.dumps(candidate(sys.argv[1]), indent=2, sort_keys=True))

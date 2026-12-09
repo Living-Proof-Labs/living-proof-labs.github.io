@@ -35,8 +35,12 @@ def hex_digest(value, length):
 
 
 def validate_lock(lock):
-    require(isinstance(lock, dict) and set(lock) == LOCK_KEYS,
-            'documentation lock requires exactly mode, repository, commit, manifest_sha256')
+    require(isinstance(lock, dict) and set(lock) in (LOCK_KEYS, LOCK_KEYS | {'release_tag'}),
+            'documentation lock requires mode, repository, commit, manifest_sha256 and optional release_tag')
+    if 'release_tag' in lock:
+        require(isinstance(lock['release_tag'], str) and
+                re.fullmatch(r'v(?:0|[1-9][0-9]*)(?:[.](?:0|[1-9][0-9]*)){2}', lock['release_tag']),
+                'invalid stable source release tag')
     require(lock['mode'] == MODE, 'unsupported documentation lock mode')
     require(lock['repository'] == REPOSITORY, 'unexpected content repository')
     require(hex_digest(lock['commit'], 40), 'content commit must be a full lowercase SHA')

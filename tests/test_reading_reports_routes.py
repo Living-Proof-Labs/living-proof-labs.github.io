@@ -45,10 +45,7 @@ class HtmlRoutes(unittest.TestCase):
         ):
             self.assertIn(phrase, text)
         lock = json.loads((ROOT / 'content.lock.json').read_text())
-        if lock.get('mode') == 'documentation-v1' or not lock.get('tag'):
-            label = 'commit'
-        else:
-            label = lock['tag']
+        label = lock.get('release_tag') or lock.get('tag') or 'commit'
         self.assertIn(f' · content {label} · publisher ', text)
         self.assertNotIn(lock['commit'][:7], text)
 

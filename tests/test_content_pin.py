@@ -41,8 +41,8 @@ def make_content_repo(repo, *, tag='v1.0.0', tag_on_branch_only=False):
     return commit
 
 
-REVIEWED_SOURCE = '961df6c86fb5c25519df6893f1f3cf97cfe59e69'
-REVIEWED_DIGEST = '5fb706808fc085ee055554ae3d2824e0e35848de50c8b4e3bdfadba7e9eada3f'
+REVIEWED_SOURCE = 'dd7f5260a9bf60246ec9250edb793600d8cdebc0'
+REVIEWED_DIGEST = 'd91c8b3ab4f83ac14fa02711ef422be190754838c62b99ce413d7fff501d2508'
 
 
 class CommittedLock(unittest.TestCase):
@@ -51,7 +51,7 @@ class CommittedLock(unittest.TestCase):
         self.assertEqual(lock['repository'], 'Living-Proof-Labs/.github')
         self.assertEqual(lock_errors(lock), [])
         if lock.get('mode') == 'documentation-v1':
-            self.assertEqual(set(lock), {'mode', 'repository', 'commit', 'manifest_sha256'})
+            self.assertEqual(set(lock), {'mode', 'repository', 'commit', 'manifest_sha256', 'release_tag'})
         else:
             self.assertEqual(set(lock), {'repository', 'tag', 'commit'})
 
@@ -62,6 +62,7 @@ class CommittedLock(unittest.TestCase):
             'repository': 'Living-Proof-Labs/.github',
             'commit': REVIEWED_SOURCE,
             'manifest_sha256': REVIEWED_DIGEST,
+            'release_tag': 'v1.10.6',
         })
         self.assertNotIn('tag', lock)
 

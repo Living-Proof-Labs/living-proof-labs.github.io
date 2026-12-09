@@ -1,5 +1,5 @@
 {
-  "commit": "961df6c86fb5c25519df6893f1f3cf97cfe59e69",
+  "commit": "dd7f5260a9bf60246ec9250edb793600d8cdebc0",
   "files": [
     {
       "path": "docs/GITHUB-APPS.md",
@@ -18,13 +18,13 @@
     },
     {
       "path": "docs/directory.json",
-      "sha256": "4553d1d29624c794e51fdee6d0a5d19f4e93ae24f1d84474d6a0ef7d85e959ef",
-      "size": 11449
+      "sha256": "5704e7d61e1bfd1c5c65d84167a2a051ae46ea360bad986ec988544670645fa6",
+      "size": 11431
     },
     {
       "path": "docs/index.md",
-      "sha256": "e6a8c28b44dd6c2149de52cd85e0a961d4565cd5da5fd3a9ba0137ec7bbd5b6d",
-      "size": 15579
+      "sha256": "da87465cf8397aeb61053c7b3e98f0193386edfa9ca0b3b6f706c167d7b3c048",
+      "size": 15561
     },
     {
       "path": "docs/media/NOTICE.txt",

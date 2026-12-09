@@ -94,7 +94,8 @@ def main(argv, root=ROOT):
         return 1
     repo = Path(argv[1] if len(argv) > 1 else os.environ.get('CONTENT_DIR') or root / '.content')
     if lock.get('mode') == 'documentation-v1':
-        from docs_source import projection_identity, source_evidence
+        from docs_source import projection_identity, source_evidence, verify_release
+        verify_release(lock)
         identity = projection_identity(lock, repo)
         evidence = source_evidence(lock['commit'])
         from docs_source import verify_evidence
