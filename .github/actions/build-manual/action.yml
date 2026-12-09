@@ -1,0 +1,137 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Build and verify repository manual
+description: >-
+  Runs the unified Living Proof Labs repository manual build and verification
+  pipeline for both pull request previews and release Pages deployments.
+inputs:
+  mode:
+    description: Build mode ('preview' or 'release').
+    required: false
+    default: preview
+  version:
+    description: Release version (without leading v); required when mode is 'release'.
+    required: false
+    default: ''
+  release-tag:
+    description: Release tag (vX.Y.Z); required when mode is 'release'.
+    required: false
+    default: ''
+  source-commit:
+    description: Exact source commit SHA; defaults to HEAD in preview mode.
+    required: false
+    default: ''
+  brand-destination:
+    description: Destination path for the staged shared brand.css stylesheet.
+    required: false
+    default: artifacts/manual/brand.css
+  python-version:
+    description: Python version to provision via setup-uv.
+    required: false
+    default: '3.12'
+  task-version:
+    description: Task CLI version to provision via setup-task.
+    required: false
+    default: '3.54.0'
+outputs:
+  brand-css:
+    description: Path to the staged shared brand.css stylesheet.
+    value: ${{ steps.brand.outputs.brand_css }}
+  artifact-name:
+    description: Uploaded Pages artifact name (release mode).
+    value: ${{ steps.pages-name.outputs.name }}
+  artifact-id:
+    description: Uploaded Pages artifact ID (release mode).
+    value: ${{ steps.pages.outputs.artifact-id }}
+  tar-sha256:
+    description: SHA-256 digest of the archived Pages tar (release mode).
+    value: ${{ steps.pages-name.outputs.tar-sha256 }}
+runs:
+  using: composite
+  steps:
+    - name: Validate build-manual inputs
+      shell: bash
+      env:
+        BUILD_MODE: ${{ inputs.mode }}
+        MANUAL_VERSION: ${{ inputs.version }}
+        RELEASE_TAG: ${{ inputs.release-tag }}
+      run: |
+        set -euo pipefail
+        case "${BUILD_MODE}" in
+          preview) ;;
+          release)
+            if [[ -z "${MANUAL_VERSION}" || -z "${RELEASE_TAG}" ]]; then
+              echo "mode=release requires both version and release-tag" >&2
+              exit 1
+            fi
+            ;;
+          *)
+            echo "Unsupported mode '${BUILD_MODE}'; expected 'preview' or 'release'" >&2
+            exit 1
+            ;;
+        esac
+    - name: Set up uv and Python
+      uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+      with:
+        python-version: ${{ inputs.python-version }}
+        enable-cache: true
+    - name: Set up Task
+      uses: go-task/setup-task@a00fbb05ce67b35648be3c78cbc9fd85354c757e # v2.2.0
+      with:
+        version: ${{ inputs.task-version }}
+    - name: Install manual tools
+      shell: bash
+      run: task manual:setup
+    - name: Stage shared docs theme
+      id: brand
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        DEST_PATH: ${{ inputs.brand-destination }}
+      run: |
+        set -euo pipefail
+        brand_css="${ACTION_PATH}/../../../brand/docs/brand.css"
+        if [[ ! -f "${brand_css}" ]]; then
+          echo "Missing shared stylesheet: ${brand_css}" >&2
+          exit 1
+        fi
+        mkdir -p "$(dirname "${DEST_PATH}")"
+        cp "${brand_css}" "${DEST_PATH}"
+        echo "brand_css=${DEST_PATH}" >> "${GITHUB_OUTPUT}"
+    - name: Build repository manual
+      shell: bash
+      env:
+        MANUAL_VERSION: ${{ inputs.version }}
+        SOURCE_COMMIT: ${{ inputs.source-commit }}
+      run: task manual:build
+    - name: Verify repository manual
+      shell: bash
+      run: task manual:verify
+    - name: Upload pull request manual preview
+      if: ${{ !cancelled() && inputs.mode == 'preview' }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: repository-manual-preview-${{ github.run_attempt }}
+        path: artifacts/manual/
+        retention-days: 14
+        if-no-files-found: error
+    - name: Archive accepted Pages bytes
+      id: pages-name
+      if: ${{ inputs.mode == 'release' }}
+      shell: bash
+      env:
+        RELEASE_TAG: ${{ inputs.release-tag }}
+      run: |
+        set -euo pipefail
+        echo "name=github-pages-${RELEASE_TAG}-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "${GITHUB_OUTPUT}"
+        tar --directory artifacts/manual/html --create --file "${RUNNER_TEMP}/artifact.tar" .
+        digest=$(sha256sum "${RUNNER_TEMP}/artifact.tar")
+        echo "tar-sha256=${digest%% *}" >> "${GITHUB_OUTPUT}"
+    - name: Upload Pages artifact
+      id: pages
+      if: ${{ inputs.mode == 'release' }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: ${{ steps.pages-name.outputs.name }}
+        path: ${{ runner.temp }}/artifact.tar
+        retention-days: 1
+        if-no-files-found: error
