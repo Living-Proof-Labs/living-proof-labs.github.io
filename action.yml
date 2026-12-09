@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Living Proof Labs Docs Theme
+description: Provides the shared Living Proof Labs documentation stylesheet (brand.css) for repository manuals.
+inputs:
+  destination:
+    description: Optional destination path to copy brand.css into.
+    required: false
+    default: ''
+outputs:
+  brand-css:
+    description: Path to the shared brand.css stylesheet in this action checkout.
+    value: ${{ steps.brand.outputs.brand_css }}
+runs:
+  using: composite
+  steps:
+    - name: Expose shared brand.css
+      id: brand
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        DEST_PATH: ${{ inputs.destination }}
+      run: |
+        set -euo pipefail
+        brand_css="${ACTION_PATH}/brand/docs/brand.css"
+        if [[ ! -f "${brand_css}" ]]; then
+          echo "Missing shared stylesheet: ${brand_css}" >&2
+          exit 1
+        fi
+        echo "brand_css=${brand_css}" >> "${GITHUB_OUTPUT}"
+        if [[ -n "${DEST_PATH}" ]]; then
+          mkdir -p "$(dirname "${DEST_PATH}")"
+          cp "${brand_css}" "${DEST_PATH}"
+        fi

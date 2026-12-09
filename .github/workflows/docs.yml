@@ -57,8 +57,6 @@ jobs:
         run: |
           python3 tools/fetch_content.py
           python3 tools/check_content_pin.py .content
-      - name: Fetch the pinned docs brand and check its tag and sha256
-        run: python3 tools/fetch_brand.py
       - name: Build locked documentation environment
         run: docker build --target development -t root-docs .
       - name: Verify this main commit unversioned, without network access
@@ -111,10 +109,24 @@ jobs:
         run: |
           python3 tools/fetch_content.py
           python3 tools/check_content_pin.py .content
-      - name: Fetch the pinned docs brand and check its tag and sha256
-        run: python3 tools/fetch_brand.py
       - name: Build locked documentation environment
         run: docker build --target development -t root-docs .
+      - name: Stage the checkout theme for the example manual
+        if: github.event_name == 'pull_request'
+        id: example-theme
+        uses: ./
+        with:
+          destination: ${{ runner.temp }}/theme-example/docs/assets/brand.css
+      - name: Render and inspect the example manual offline
+        if: github.event_name == 'pull_request'
+        env:
+          THEME_SOURCE: ${{ steps.example-theme.outputs.brand-css }}
+        run: |
+          cp -R templates/manual/. "$RUNNER_TEMP/theme-example/"
+          cmp "$THEME_SOURCE" "$RUNNER_TEMP/theme-example/docs/assets/brand.css"
+          docker run --rm --network none --user "$(id -u):$(id -g)" \
+            -v "$RUNNER_TEMP/theme-example:/workspace" root-docs \
+            sh -ec 'zensical build --clean -f mkdocs.yml && python check.py'
       - name: Build and verify candidate without network access
         run: |
           docker run --rm --network none --user "$(id -u):$(id -g)" \

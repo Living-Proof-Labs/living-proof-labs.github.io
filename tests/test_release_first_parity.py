@@ -16,7 +16,6 @@ WORKFLOW = Path(__file__).resolve().parents[1] / '.github' / 'workflows' / 'docs
 REVIEW_ARTIFACT = 'root-documentation-review-${{ github.run_attempt }}'
 SHARED_SETUP = (
     'Acquire and verify the reviewed content source',
-    'Fetch the pinned docs brand and check its tag and sha256',
     'Build locked documentation environment',
 )
 
