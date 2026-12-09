@@ -9,16 +9,13 @@ manual/project directory) is authored in
 [Living-Proof-Labs/.github `docs/`](https://github.com/Living-Proof-Labs/.github/tree/main/docs)
 and declared in its `docs/site.json`. Edit content there, not here. This repository
 owns the theme configuration, local search, navigation assembly, generated Task
-reference, redirects, link checks, source identity and deployment. The docs brand
-(colours, fonts, `brand.css`) is owned by
-[collaboration-guidelines `brand/docs/`](https://github.com/Living-Proof-Labs/collaboration-guidelines/tree/main/brand/docs);
-change it there, not here. Search covers only the
-published root pages, not other repositories' manuals.
+reference, redirects, link checks, source identity and deployment. The publisher builds with the committed
+[shared stylesheet](brand/docs/brand.css). See the [theme action and runnable
+manual example](brand/docs/README.md) for how to stage it in a manual.
+Search covers only the published root pages.
 
-`content.lock.json` is a reviewed `documentation-v1` pin of protected
-`.github` main `d1256f7a9db6c0d9729fee6bef4627691e452022` (release v1.10.1, the merge of
-Living-Proof-Labs/.github#253, which adds the integrated verification report to the
-documentation directory), and the SHA-256 of that documentation payload. The
+[content.lock.json](content.lock.json) records the reviewed protected
+`.github` content commit and the SHA-256 of its documentation payload. The
 publisher acquires those docs through the canonical GitHub API. The strict
 settings audit is not an input to this pin, and this lock does not publish an
 operational `.github` release. A later protected-main commit needs its own

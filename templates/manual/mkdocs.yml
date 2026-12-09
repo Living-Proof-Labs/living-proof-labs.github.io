@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+site_name: Example manual
+theme:
+  name: zensical
+  palette:
+    scheme: default
+    primary: custom
+    accent: custom
+extra_css:
+  - assets/brand.css

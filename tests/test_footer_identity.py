@@ -36,7 +36,8 @@ def make_publisher_fixture(root, content_repo, lock):
     )
     shutil.copytree(ROOT / 'docs', root / 'docs')
     (root / 'content.lock.json').write_text(json.dumps(lock))
-    (root / 'docs-brand.lock.json').write_text((ROOT / 'docs-brand.lock.json').read_text())
+    (root / 'brand/docs').mkdir(parents=True)
+    (root / 'brand/docs/brand.css').write_bytes(b'/* fixture-only theme sentinel */\n')
     git(root, 'init', '-q', '-b', 'main')
     git(root, 'add', '.')
     git(root, 'commit', '-q', '-m', 'publisher fixture')
@@ -186,8 +187,6 @@ class SyntheticFooterBuild(unittest.TestCase):
                  mock.patch.object(build_docs, 'STAGE', pub_repo / '.build'), \
                  mock.patch.object(build_docs, 'SITE', pub_repo / 'artifacts/site'), \
                  mock.patch.object(build_docs, 'LOCK', pub_repo / 'content.lock.json'), \
-                 mock.patch.object(build_docs, 'BRAND_LOCK', pub_repo / 'docs-brand.lock.json'), \
-                 mock.patch.object(build_docs, 'brand_css', return_value=b'/* brand */\n'), \
                  mock.patch.dict(os.environ, {
                      'CONTENT_DIR': str(content_repo),
                      'GITHUB_ACTIONS': 'false',
@@ -196,6 +195,7 @@ class SyntheticFooterBuild(unittest.TestCase):
                  }):
                 build_docs.main()
             site = pub_repo / 'artifacts/site'
+            self.assertEqual((site / 'assets/brand.css').read_bytes(), b'/* fixture-only theme sentinel */\n')
             build_json = json.loads((site / 'build.json').read_text())
             index_page = Page((site / 'index.html').read_text())
             tasks_page = Page((site / 'tasks.html').read_text())

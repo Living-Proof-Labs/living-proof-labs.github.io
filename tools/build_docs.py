@@ -22,7 +22,6 @@ import re
 import shutil
 import subprocess
 import sys
-import urllib.request
 from urllib.parse import urlsplit, urlunsplit
 
 import yaml
@@ -36,36 +35,12 @@ STAGE = ROOT / '.build'
 SITE = ROOT / 'artifacts/site'
 PUBLISHER = 'Living-Proof-Labs/living-proof-labs.github.io'
 LOCK = ROOT / 'content.lock.json'
-BRAND_LOCK = ROOT / 'docs-brand.lock.json'
 MERMAID = 'mermaid-12.2.0.min.js'
 LICENSE_PAGE = {'LICENSE': 'license.md'}
 
 
 def brand_css():
-    """Return the docs brand pinned in docs-brand.lock.json after checking its sha256.
-
-    The brand is owned by collaboration-guidelines brand/docs/. DOCS_BRAND_FILE may name a copy
-    staged by tools/fetch_brand.py (how CI and the offline `task verify` get it), and
-    DOCS_BRAND_SOURCE may name a local collaboration-guidelines checkout to read the pinned
-    commit offline. The digest is enforced on every path.
-    """
-    pin = json.loads(BRAND_LOCK.read_text())
-    staged = os.environ.get('DOCS_BRAND_FILE')
-    local = os.environ.get('DOCS_BRAND_SOURCE')
-    if staged:
-        if not Path(staged).is_file():
-            raise FileNotFoundError(f'{staged} is missing; run `task brand` (tools/fetch_brand.py) first')
-        data = Path(staged).read_bytes()
-    elif local:
-        data = subprocess.check_output(['git', '-C', local, 'show', f"{pin['commit']}:{pin['path']}"])
-    else:
-        url = f"https://raw.githubusercontent.com/{pin['repository']}/{pin['commit']}/{pin['path']}"
-        with urllib.request.urlopen(url, timeout=30) as response:
-            data = response.read()
-    digest = hashlib.sha256(data).hexdigest()
-    if digest != pin['sha256']:
-        raise ValueError(f"Docs brand {pin['version']} sha256 is {digest}, pinned {pin['sha256']}")
-    return data
+    return (ROOT / 'brand/docs/brand.css').read_bytes()
 
 
 def command(*args, cwd=None):
