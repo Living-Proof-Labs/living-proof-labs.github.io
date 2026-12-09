@@ -2,108 +2,99 @@
 """The built homepage directory matches the pinned .github content.
 
 Run after task build, as task verify does. The page is read from the built
-artifact, so a pin that loses or reverts a directory entry fails here instead of
-after deployment. The deployed site itself is checked by .github's live manual check.
-
-From .github v1.9.1 (Living-Proof-Labs/.github#239) the archived
-verification-reports-action is no longer listed, and each new repository without
-a published manual links its manual tracking issue instead of "Not yet published".
+artifact, so a pin that loses or reverts the pinned payload fails here instead
+of after deployment. Specific repository lists and directory entries are owned
+and tested in Living-Proof-Labs/.github.
 """
-import html
 import json
-import re
+import os
 import unittest
 from pathlib import Path
 
+from playwright.sync_api import sync_playwright
+
 ROOT = Path(__file__).resolve().parents[1]
 SITE = ROOT / 'artifacts/site'
-ARCHIVED = 'verification-reports-action'
-PLANNED = {
-    'livingproof-verifier': 24,
-    'livingproof-reporter': 18,
-    'livingproof-results': 33,
-    'livingproof-results-github-actions': 18,
-    'release-action': 16,
-    'pypi-action': 3,
-    'livingproof-robot': 10,
-    'livingproof-sim': 7,
-}
 
 
-def rows(page):
-    """The homepage table rows as (cell text, hrefs) pairs."""
-    found = []
-    for row in re.findall(r'<tr>(.*?)</tr>', page, flags=re.S):
-        cells = re.findall(r'<td>(.*?)</td>', row, flags=re.S)
-        if cells:
-            found.append(([' '.join(html.unescape(re.sub(r'<[^>]+>', ' ', c)).split())
-                           for c in cells], re.findall(r'href="([^"]+)"', row)))
-    return found
+def directory_rows(page, markup):
+    """Parse the artifact without executing its scripts or following its links."""
+    return page.evaluate("""markup => {
+        const doc = new DOMParser().parseFromString(markup, 'text/html');
+        const heading = doc.querySelector('h2#project-directory');
+        const tables = [];
+        for (let el = heading?.nextElementSibling; el && !el.matches('h1,h2');
+             el = el.nextElementSibling) {
+            if (el.matches('table') && Array.from(el.tHead?.rows[0]?.cells ?? [],
+                cell => cell.textContent.trim()).join('|') === 'Project|Description|Repository|Manual')
+                tables.push(el);
+        }
+        if (tables.length !== 1) throw Error('Expected one project directory table');
+        return Array.from(tables[0].tBodies).flatMap(body => Array.from(body.rows, row =>
+            Array.from(row.cells, cell => ({
+                text: cell.textContent.trim(),
+                links: Array.from(cell.querySelectorAll('a'), a => a.getAttribute('href'))
+            }))
+        ));
+    }""", markup)
 
 
 class PublishedManuals(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        index = SITE / 'index.html'
-        if not index.is_file():
-            raise AssertionError('Missing index.html; run task build and check the content manifest')
-        cls.rows = rows(index.read_text())
+        playwright = sync_playwright().start()
+        cls.addClassCleanup(playwright.stop)
+        browser = playwright.chromium.launch(
+            executable_path=os.environ.get('CHROMIUM_PATH', '/usr/bin/chromium'),
+            args=['--no-sandbox'])
+        cls.addClassCleanup(browser.close)
+        cls.page = browser.new_page()
 
-    def test_the_archived_action_is_not_listed(self):
-        for cells, hrefs in self.rows:
-            self.assertNotIn(ARCHIVED, ' '.join(cells + hrefs))
+    def assert_directory(self, markup, directory):
+        rows = directory_rows(self.page, markup)
+        self.assertEqual(len(rows), len(directory['projects']))
+        for cells, project in zip(rows, directory['projects'], strict=True):
+            repo = project['repository']
+            self.assertEqual(len(cells), 4, repo)
+            self.assertEqual(cells[2], {'text': repo, 'links': ['https://github.com/Living-Proof-Labs/' + repo]})
+            urls = [m['url'] for m in directory['manuals'] if m['repository'] == repo]
+            if urls:
+                self.assertEqual(cells[3]['links'], urls, repo)
+            else:
+                dest = project.get('documentation', {'label': 'Not yet published'})
+                self.assertEqual(cells[3], {'text': dest['label'],
+                                            'links': [dest['url']] if dest.get('url') else []}, repo)
 
-    def test_new_repositories_link_their_manual_tracking_issue(self):
-        for repository, number in PLANNED.items():
-            with self.subTest(repository=repository):
-                source = f'https://github.com/Living-Proof-Labs/{repository}'
-                matching = [(cells, hrefs) for cells, hrefs in self.rows if source in hrefs]
-                self.assertEqual(len(matching), 1, 'the repository must be listed exactly once')
-                cells, hrefs = matching[0]
-                self.assertEqual(hrefs, [source, f'{source}/issues/{number}'])
-                self.assertEqual(cells[-1], f'Planned (#{number})')
-                self.assertNotIn('Not yet published', cells)
+    def test_homepage_renders_published_manual_rows(self):
+        content = Path(os.environ.get('CONTENT_DIR') or ROOT / '.content')
+        self.assert_directory((SITE / 'index.html').read_text(),
+                              json.loads((content / 'docs/directory.json').read_text()))
 
-    def test_homepage_lists_the_verification_report(self):
-        url = 'https://docs.livingprooflabs.com/livingproof/verification-report/'
-        source = 'https://github.com/Living-Proof-Labs/livingproof'
-        matching = [(cells, hrefs) for cells, hrefs in self.rows if source in hrefs]
-        self.assertEqual(len(matching), 1, 'livingproof must be listed exactly once')
-        cells, hrefs = matching[0]
-        self.assertIn(url, hrefs)
-        self.assertIn('Integrated verification report (mock run)', cells[-1])
+    def test_missing_or_changed_directory_entries_are_detected(self):
+        directory = {'projects': [{'repository': 'example'}], 'manuals': [
+            {'repository': 'example', 'url': '/manual'}, {'repository': 'example', 'url': '/report'}]}
+        header = '<thead><tr><th>Project</th><th>Description</th><th>Repository</th><th>Manual</th></tr></thead>'
+        report = '<a href="/report">Report</a>'
+        row = ('<tr><td>Example</td><td>Example project</td>'
+               '<td><a href="https://github.com/Living-Proof-Labs/example">example</a></td>'
+               '<td><a href="/manual">Manual</a> ' + report + '</td></tr>')
 
-    def test_verify_and_report_actions_link_their_published_manuals(self):
-        manuals = {
-            'verify-action': 'https://docs.livingprooflabs.com/verify-action/',
-            'report-action': 'https://docs.livingprooflabs.com/report-action/',
-        }
-        for repository, manual in manuals.items():
-            with self.subTest(repository=repository):
-                source = f'https://github.com/Living-Proof-Labs/{repository}'
-                matching = [(cells, hrefs) for cells, hrefs in self.rows if source in hrefs]
-                self.assertEqual(len(matching), 1, 'the repository must be listed exactly once')
-                cells, hrefs = matching[0]
-                self.assertEqual(hrefs, [source, manual])
-                self.assertEqual(cells[-1], 'Manual')
-                self.assertNotIn('Planned', cells[-1])
+        def table(body):
+            return '<table>' + header + '<tbody>' + body + '</tbody></table>'
+
+        prefix = table(row) + '<h2 id="project-directory">Directory</h2>'
+        suffix = '<h2>Elsewhere</h2>' + table(row)
+        self.assert_directory(prefix + table(row) + suffix, directory)
+        for reason, body in [('missing row', ''), ('missing link', row.replace(report, 'Report')),
+                             ('changed target', row.replace('href="/report"', 'href="/wrong"'))]:
+            with self.subTest(reason=reason), self.assertRaises(AssertionError):
+                self.assert_directory(prefix + table(body) + suffix, directory)
 
     def test_the_pinned_content_is_the_reviewed_documentation_payload(self):
         identity = json.loads((SITE / 'build.json').read_text())
         lock = json.loads((ROOT / 'content.lock.json').read_text())
         self.assertEqual(identity['content']['commit'], lock['commit'])
         self.assertEqual(identity['content']['manifest_sha256'], lock['manifest_sha256'])
-
-    def test_homepage_drops_the_stale_live_report_sentence(self):
-        # .github#248 replaced the longer sentence with the shorter one.
-        stale = 'Current results are on the live report linked under the video.'
-        current = ('One recorded comparison shows that loop on a single date: '
-                   'the same hallway, two controllers, measured together. '
-                   'The caption dates the recording.')
-        page = (SITE / 'index.html').read_text()
-        text = ' '.join(html.unescape(re.sub(r'<[^>]+>', ' ', page)).split())
-        self.assertIn(current, text)
-        self.assertNotIn(stale, text)
 
 
 if __name__ == '__main__':
