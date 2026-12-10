@@ -287,7 +287,7 @@ jobs:
           cp tools/release_git "$dir/git"
           chmod 0755 "$dir/git"
           echo "$dir" >> "$GITHUB_PATH"
-      - uses: Living-Proof-Labs/collaboration-guidelines/.github/actions/semantic-release@v9.21.3
+      - uses: Living-Proof-Labs/collaboration-guidelines/.github/actions/semantic-release@v10.0.10
         id: release
         with:
           token: ${{ github.token }}
@@ -505,7 +505,7 @@ jobs:
             echo "commit=$(jq -er .commit content.lock.json)"
             echo "manifest=$(jq -er .manifest_sha256 content.lock.json)"
           } >> "$GITHUB_OUTPUT"
-      - uses: Living-Proof-Labs/.github/actions/post-release-check@v1.7.1
+      - uses: Living-Proof-Labs/.github/actions/post-release-check@v1.11.3
         with:
           mode: live
           checkout: 'false'
