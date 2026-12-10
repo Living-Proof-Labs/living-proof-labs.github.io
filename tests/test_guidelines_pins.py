@@ -1,14 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""collaboration-guidelines bumps move every consumer pin together and keep the release interface.
-
-Proposed by Vera in the capability-verifier#72 review (guidelines bump checklist items 2, 3 and 6),
-adapted for this repository. Offline: the shared release interface is recorded here and checked
-against the publisher's writer and resolver calls. When a guidelines release changes either
-interface, update SHARED_WORKFLOWS in the same pull request after reading the diff.
-LIVINGPROOF_NETWORK=1 also compares the recorded interfaces with the pinned tag.
-
-Run with: python3 -m unittest discover -s tests -p test_guidelines_pins.py
-"""
+"""Check the publisher’s independently pinned release interfaces and Renovate policy."""
 
 from __future__ import annotations
 
@@ -20,21 +11,22 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from urllib.request import urlopen
 
 REPO = "Living-Proof-Labs/collaboration-guidelines"
 TAG = r"v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
 USES = re.compile(
-    rf"^\s+uses:\s*{re.escape(REPO)}/\.github/workflows/"
-    rf"(?P<file>[\w.-]+\.ya?ml)@(?P<ref>\S+)\s*$",
+    r"^\s+uses:\s*Living-Proof-Labs/release-action/\.github/workflows/"
+    rf"(?P<file>[\w.-]+\.ya?ml)@(?P<ref>\S+)(?: +#[^\n]*)?\s*$",
     re.MULTILINE,
 )
 # The writer workflow checks out moving main. This publisher calls the writer
 # action directly so the sealed commit can be tagged after main advances.
 ACTION = re.compile(
-    rf"^\s+uses:\s*{re.escape(REPO)}/\.github/actions/semantic-release@(?P<ref>\S+)\s*$",
+    rf"^\s+- uses:\s*{re.escape(REPO)}/\.github/actions/semantic-release@(?P<ref>\S+)\s*$",
     re.MULTILINE,
 )
-PRESET = re.compile(rf"^github>{REPO}:renovate-preset#(?P<ref>.+)$")
+PRESET = re.compile(rf"^github>{REPO}:renovate-batching/leaves#(?P<ref>.+)$")
 SHARED_WORKFLOWS = {
     "semantic-release.yml": {
         "inputs": {"dry-run", "draft-release", "expected-version", "expected-commit"},
@@ -92,7 +84,6 @@ def pinned_versions(text: str | None = None, config: dict | None = None) -> set[
     refs = set(preset_refs(config))
     if text is not None or workflow_path() is not None:
         body = text if text is not None else workflow_path().read_text()
-        refs |= {match.group("ref") for match in guideline_calls(text).values()}
         refs |= {match.group("ref") for match in ACTION.finditer(body)}
     return refs
 
@@ -140,12 +131,8 @@ def released_checks(ref: str) -> dict[str, str]:
 
         git("init", "--quiet")
         git("fetch", "--quiet", "--depth=1", f"https://github.com/{REPO}.git", f"refs/tags/{ref}")
-        return {
-            path: git("show", f"FETCH_HEAD:{path}")
-            for path in ("renovate-preset.json", *(
-                f".github/workflows/{file}" for file in SHARED_WORKFLOWS
-            ))
-        }
+        return {path: git("show", f"FETCH_HEAD:{path}")
+                for path in ("renovate-batching.json", "renovate-preset.json")}
 
 
 class GuidelinesPins(unittest.TestCase):
@@ -155,15 +142,8 @@ class GuidelinesPins(unittest.TestCase):
         for ref in refs:
             self.assertRegex(ref, rf"^{TAG}$", f"{ref} is not a full vX.Y.Z release tag")
 
-    def test_workflow_call_and_renovate_preset_name_one_guidelines_release(self) -> None:
-        refs = pinned_versions()
-        self.assertEqual(len(refs), 1, sorted(refs))
-
-    @unittest.skipUnless(workflow_path() is not None, "this repository has no guidelines workflow call")
-    def test_mismatched_pins_are_reported(self) -> None:
-        text = workflow_path().read_text()
-        mutated = USES.sub(lambda m: m.group(0).replace(m.group("ref"), "v2.2.0", 1), text, count=1)
-        self.assertEqual(pinned_versions(mutated), {*preset_refs(), "v2.2.0"})
+    def test_candidate_uses_an_immutable_commit(self) -> None:
+        self.assertRegex(guideline_calls()["version"].group("ref"), r"^[0-9a-f]{40}$")
 
     def test_release_calls_use_only_their_shared_interfaces(self) -> None:
         path = workflow_path()
@@ -197,14 +177,16 @@ class GuidelinesPins(unittest.TestCase):
         self.assertIn("tag", found - SHARED_WORKFLOWS["semantic-release.yml"]["outputs"])
 
     @unittest.skipUnless(os.environ.get("LIVINGPROOF_NETWORK"), "set LIVINGPROOF_NETWORK=1")
-    def test_recorded_interfaces_match_both_pinned_shared_workflows(self) -> None:
+    def test_recorded_candidate_interface_matches_pinned_workflow(self) -> None:
         calls = guideline_calls()
         self.assertCountEqual(
             [match.group("file") for match in calls.values()], ["semantic-release-candidate.yml"])
         for match in calls.values():
             file, ref = match.group("file", "ref")
             with self.subTest(workflow=file, tag=ref):
-                shared = released_checks(ref)[f".github/workflows/{file}"]
+                url = f"https://raw.githubusercontent.com/Living-Proof-Labs/release-action/{ref}/.github/workflows/{file}"
+                with urlopen(url, timeout=45) as response:
+                    shared = response.read().decode()
                 for section in ("inputs", "outputs"):
                     self.assertEqual(_workflow_call_keys(shared, section), SHARED_WORKFLOWS[file][section])
 
@@ -226,14 +208,14 @@ class GuidelinesPins(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("LIVINGPROOF_NETWORK"), "set LIVINGPROOF_NETWORK=1")
     def test_pinned_preset_keeps_docs_brand_disabled_by_default(self) -> None:
         # Proposed by Vera in the living-proof-labs.github.io#51 review.
-        refs = pinned_versions()
-        self.assertTrue(refs, "expected a Renovate preset pin")
-        (ref,) = refs
-        preset = json.loads(released_checks(ref)["renovate-preset.json"])
+        (ref,) = preset_refs()
+        files = released_checks(ref)
+        self.assertIn("./renovate-preset", json.loads(files["renovate-batching.json"])["leaves"]["extends"])
+        preset = json.loads(files["renovate-preset.json"])
         brand_rules = [
             rule
             for rule in preset.get("packageRules", [])
-            if "docs-brand" in json.dumps(rule) or rule.get("matchDepTypes") == ["docs-brand"]
+            if "docs-brand" in rule.get("matchDepTypes", [])
         ]
         self.assertTrue(brand_rules, f"pinned {ref} preset has no docs-brand packageRule")
         for rule in brand_rules:

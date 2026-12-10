@@ -228,7 +228,7 @@ class DeployWorkflow(unittest.TestCase):
         self.assertEqual(self.workflow['permissions'], {'contents': 'read'})
         jobs = self.workflow['jobs']
         version, build, release, deploy = (jobs[k] for k in ('version', 'build', 'release', 'deploy'))
-        prefix = 'Living-Proof-Labs/collaboration-guidelines/.github/workflows/'
+        prefix = 'Living-Proof-Labs/release-action/.github/workflows/'
         self.assertEqual(version['uses'].partition('@')[0], f'{prefix}semantic-release-candidate.yml')
         self.assertEqual(version['permissions'], {'contents': 'read'})
         # Release-first (#135): a main push builds from the release; other events from the plan.
@@ -260,10 +260,8 @@ class DeployWorkflow(unittest.TestCase):
         writer = next(step for step in release['steps']
                       if 'semantic-release@' in step.get('uses', ''))
         self.assertEqual(writer['id'], 'release')
-        candidate_ref = version['uses'].rpartition('@')[2]
-        self.assertEqual(
-            writer['uses'],
-            'Living-Proof-Labs/collaboration-guidelines/.github/actions/semantic-release@' + candidate_ref)
+        self.assertRegex(writer['uses'],
+                         r'^Living-Proof-Labs/collaboration-guidelines/\.github/actions/semantic-release@v\d+\.\d+\.\d+$')
         self.assertEqual(writer['with'], {'token': '${{ github.token }}'})
         for job in (jobs['verify-transport'], deploy):
             self.assertEqual(job['env']['PUBLISHER_VERSION'], '${{ needs.build.outputs.artifact-version }}')
