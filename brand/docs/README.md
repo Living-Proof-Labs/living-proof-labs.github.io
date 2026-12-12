@@ -24,3 +24,9 @@ The pull request [workflow](../../.github/workflows/docs.yml) stages the file
 by invoking the checkout action before running this example. An external caller
 should pin the action to a reviewed immutable theme revision. Changing the
 publisher content lock or publishing a site release does not update a caller's pin.
+
+The protected publisher workflow uses `brand/docs/VERSION` for stable
+`docs-theme-vX.Y.Z` releases. Bump the marker together with a change to
+`action.yml` or `brand/docs/brand.css`. Content-only releases keep the existing
+theme pin. If tag creation succeeds but release creation fails, the workflow
+refuses to adopt the incomplete tag automatically.

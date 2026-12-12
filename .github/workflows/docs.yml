@@ -517,3 +517,24 @@ jobs:
             content.commit=${{ steps.lock.outputs.commit }}
             content.locked_commit=${{ steps.lock.outputs.commit }}
             content.manifest_sha256=${{ steps.lock.outputs.manifest }}
+  release-theme:
+    needs: [release, build, post-deploy-check]
+    if: >-
+      !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      needs.release.result == 'success' && needs.build.result == 'success' &&
+      needs.post-deploy-check.result == 'success' && needs.release.outputs.published == 'true' && needs.release.outputs.commit == github.sha &&
+      needs.build.outputs.artifact-commit == github.sha
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Publish a changed theme version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SITE_TAG: ${{ needs.release.outputs.git-tag }}
+        run: python3 tools/release_theme.py
