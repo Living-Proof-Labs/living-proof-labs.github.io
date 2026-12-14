@@ -21,6 +21,18 @@ inputs:
     description: Workflow filename that produces pr-preview-site artifacts.
     required: false
     default: manual.yml
+  release-workflow:
+    description: When set, restore the exact release Pages artifact instead of using main-dir.
+    required: false
+    default: ''
+  release-tag:
+    description: Published release tag for artifact restoration.
+    required: false
+    default: ''
+  release-commit:
+    description: Published release commit for artifact restoration.
+    required: false
+    default: ''
   token:
     description: GitHub token with actions:read and contents:read.
     required: false
@@ -37,8 +49,17 @@ runs:
         OUTPUT_DIR: ${{ inputs.output-dir }}
         PREVIEW_WORKFLOW: ${{ inputs.preview-workflow }}
         TARGET_REPO: ${{ github.repository }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        RELEASE_WORKFLOW: ${{ inputs.release-workflow }}
+        RELEASE_TAG: ${{ inputs.release-tag }}
+        RELEASE_COMMIT: ${{ inputs.release-commit }}
       run: |
         set -euo pipefail
+        if [[ -n "$RELEASE_WORKFLOW" ]]; then
+          python3 "${ACTION_PATH}/publish_pr_previews.py" restore-release \
+            --repo "$TARGET_REPO" --workflow "$RELEASE_WORKFLOW" --branch "$DEFAULT_BRANCH" \
+            --tag "$RELEASE_TAG" --commit "$RELEASE_COMMIT" --target "$MAIN_DIR"
+        fi
         python3 "${ACTION_PATH}/publish_pr_previews.py" assemble \
           --repo "${TARGET_REPO}" \
           --workflow "${PREVIEW_WORKFLOW}" \
