@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import json
 import re
 import tarfile
 import tempfile
@@ -387,6 +388,67 @@ class ResolveLatestReleaseTests(unittest.TestCase):
         api.release = {"tag_name": "v1.0.0", "draft": True, "prerelease": False}
         with self.assertRaises(ValueError):
             publish_pr_previews.resolve_latest_release(api.get_json, REPO)
+
+
+class ReleaseBundleRestoreTests(unittest.TestCase):
+    def test_uses_exact_release_bundle_not_combined_pages_or_pr_output(self) -> None:
+        artifact_name = f"github-pages-v1.8.0-{SHA_A}-17-1"
+        report = b"release system-test report"
+        metadata = {"edition": "release", "version": "1.8.0", "source_commit": SHA_A}
+        output = io.BytesIO()
+        with zipfile.ZipFile(output, "w") as zf:
+            zf.writestr(
+                "artifact.tar",
+                _make_tar_bytes(
+                    [
+                        ("index.html", b'<a href="system-test/index.html">Open report</a>', None, None),
+                        ("build.json", json.dumps(metadata).encode(), None, None),
+                        ("system-test/index.html", report, None, None),
+                    ]
+                ),
+            )
+        downloads: list[str] = []
+
+        def api(url: str) -> dict:
+            if "/workflows/release.yml/runs?" in url:
+                self.assertIn(f"head_sha={SHA_A}", url)
+                run = {
+                    "id": 17, "run_attempt": 1, "head_sha": SHA_A, "head_branch": "main",
+                    "event": "push", "conclusion": "success", "head_repository": {"full_name": REPO},
+                }
+                return {"workflow_runs": [{**run, "id": 99, "event": "pull_request"}, run]}
+            self.assertIn("/runs/17/artifacts?", url)
+            return {
+                "artifacts": [
+                    {"id": 1, "name": "github-pages", "expired": False},
+                    {"id": 2, "name": artifact_name, "expired": True},
+                    {"id": 3, "name": artifact_name, "expired": False},
+                ]
+            }
+
+        def download(url: str) -> bytes:
+            downloads.append(url)
+            return output.getvalue()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "release"
+            publish_pr_previews.restore_release(
+                repo=REPO, workflow="release.yml", branch="main", tag="v1.8.0",
+                commit=SHA_A, target=target, get_json=api, get_bytes=download,
+            )
+            self.assertEqual((target / "system-test" / "index.html").read_bytes(), report)
+            self.assertEqual(downloads, [f"https://api.github.com/repos/{REPO}/actions/artifacts/3/zip"])
+
+    def test_missing_release_bundle_does_not_create_a_replacement_site(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "release"
+            with self.assertRaisesRegex(ValueError, "leave Pages unchanged"):
+                publish_pr_previews.restore_release(
+                    repo=REPO, workflow="release.yml", branch="main", tag="v1.8.0",
+                    commit=SHA_A, target=target, get_json=lambda _: {"workflow_runs": []},
+                    get_bytes=lambda _: self.fail("Should not download another artifact"),
+                )
+            self.assertFalse(target.exists())
 
 
 if __name__ == "__main__":
