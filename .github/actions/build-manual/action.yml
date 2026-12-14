@@ -4,6 +4,10 @@ description: >-
   Runs the unified Living Proof Labs repository manual build and verification
   pipeline for both pull request previews and release Pages deployments.
 inputs:
+  release-retention-days:
+    description: Days to retain the exact Pages bundle for preview republishing.
+    required: false
+    default: '1'
   mode:
     description: Build mode ('preview' or 'release').
     required: false
@@ -147,5 +151,5 @@ runs:
       with:
         name: ${{ steps.pages-name.outputs.name }}
         path: ${{ runner.temp }}/artifact.tar
-        retention-days: 1
+        retention-days: ${{ inputs.release-retention-days }}
         if-no-files-found: error
