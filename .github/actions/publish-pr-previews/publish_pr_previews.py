@@ -131,6 +131,46 @@ def find_preview_artifact_url(repo: str, run_id: int, token: str) -> str | None:
     return None
 
 
+def fetch_latest_release_main(
+    repo: str,
+    release_workflow: str,
+    default_branch: str,
+    target_dir: Path,
+    token: str,
+) -> None:
+    """Download and extract the latest successful release Pages artifact from default_branch."""
+    encoded_workflow = urllib.parse.quote(release_workflow, safe="")
+    runs_url = (
+        f"https://api.github.com/repos/{repo}/actions/workflows/"
+        f"{encoded_workflow}/runs?branch={urllib.parse.quote(default_branch, safe='')}"
+        f"&status=completed&per_page=20"
+    )
+    runs_data = _github_json(runs_url, token)
+    for run in runs_data.get("workflow_runs", []):
+        if run.get("conclusion") != "success":
+            continue
+        run_id = int(run["id"])
+        artifacts_url = f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/artifacts?per_page=50"
+        artifacts_data = _github_json(artifacts_url, token)
+        for artifact in artifacts_data.get("artifacts", []):
+            name = str(artifact.get("name", ""))
+            if name.startswith("github-pages-") and not artifact.get("expired", False):
+                zip_bytes = _github_request(
+                    str(artifact["archive_download_url"]),
+                    token,
+                    accept="application/vnd.github+json",
+                )
+                with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+                    if "artifact.tar" not in zf.namelist():
+                        continue
+                    safe_extract_tar_bytes(zf.read("artifact.tar"), target_dir)
+                print(f"Using released main manual from {release_workflow} run {run_id} ({name})")
+                return
+    raise RuntimeError(
+        f"No unexpired github-pages-* artifact found in recent successful {release_workflow} runs on {default_branch}"
+    )
+
+
 def render_pr_index_html(repo: str, previews: list[dict[str, Any]]) -> str:
     """Render a clean HTML index page listing active PR previews."""
     rows = []
@@ -177,14 +217,22 @@ def render_pr_index_html(repo: str, previews: list[dict[str, Any]]) -> str:
 def publish_previews(
     repo: str,
     workflow: str,
-    main_dir: Path,
+    main_dir: Path | None,
     output_dir: Path,
     token: str,
+    *,
+    release_workflow: str | None = None,
+    default_branch: str = "main",
 ) -> list[dict[str, Any]]:
-    """Assemble main_dir and eligible PR previews into output_dir."""
+    """Assemble main_dir (or latest release artifact) and eligible PR previews into output_dir."""
     if output_dir.exists():
         shutil.rmtree(output_dir)
-    shutil.copytree(main_dir, output_dir)
+    if main_dir is not None:
+        shutil.copytree(main_dir, output_dir)
+    elif release_workflow:
+        fetch_latest_release_main(repo, release_workflow, default_branch, output_dir, token)
+    else:
+        raise ValueError("Either main_dir or release_workflow must be provided")
 
     pulls_url = f"https://api.github.com/repos/{repo}/pulls?state=open&per_page=100"
     pulls = _github_json(pulls_url, token)
@@ -241,7 +289,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True, help="owner/repo")
     parser.add_argument("--workflow", default="manual.yml", help="Preview workflow filename")
-    parser.add_argument("--main-dir", required=True, type=Path, help="Built main HTML directory")
+    parser.add_argument("--main-dir", type=Path, default=None, help="Built main HTML directory")
+    parser.add_argument("--release-workflow", default=None, help="Release workflow filename to fetch main artifact from")
+    parser.add_argument("--default-branch", default="main", help="Default branch name")
     parser.add_argument("--output-dir", required=True, type=Path, help="Combined Pages directory")
     args = parser.parse_args()
 
@@ -256,6 +306,8 @@ def main() -> int:
         main_dir=args.main_dir,
         output_dir=args.output_dir,
         token=token,
+        release_workflow=args.release_workflow,
+        default_branch=args.default_branch,
     )
     return 0
 

@@ -5,9 +5,17 @@ description: >-
   pull request previews under pr/<number>/ and uploads the GitHub Pages artifact.
 inputs:
   main-dir:
-    description: Path to the built main manual HTML directory.
+    description: Path to the built main manual HTML directory (leave empty to fetch from release-workflow).
     required: false
-    default: artifacts/manual/html
+    default: ''
+  release-workflow:
+    description: Release workflow filename to fetch the sealed main Pages artifact from when main-dir is empty.
+    required: false
+    default: release.yml
+  default-branch:
+    description: Default branch name.
+    required: false
+    default: main
   output-dir:
     description: Path to the combined Pages output directory.
     required: false
@@ -29,16 +37,24 @@ runs:
         GITHUB_TOKEN: ${{ inputs.token }}
         ACTION_PATH: ${{ github.action_path }}
         MAIN_DIR: ${{ inputs.main-dir }}
+        RELEASE_WORKFLOW: ${{ inputs.release-workflow }}
+        DEFAULT_BRANCH: ${{ inputs.default-branch }}
         OUTPUT_DIR: ${{ inputs.output-dir }}
         PREVIEW_WORKFLOW: ${{ inputs.preview-workflow }}
         TARGET_REPO: ${{ github.repository }}
       run: |
         set -euo pipefail
-        python3 "${ACTION_PATH}/publish_pr_previews.py" \
-          --repo "${TARGET_REPO}" \
-          --workflow "${PREVIEW_WORKFLOW}" \
-          --main-dir "${MAIN_DIR}" \
+        args=(
+          --repo "${TARGET_REPO}"
+          --workflow "${PREVIEW_WORKFLOW}"
           --output-dir "${OUTPUT_DIR}"
+        )
+        if [[ -n "${MAIN_DIR}" ]]; then
+          args+=(--main-dir "${MAIN_DIR}")
+        else
+          args+=(--release-workflow "${RELEASE_WORKFLOW}" --default-branch "${DEFAULT_BRANCH}")
+        fi
+        python3 "${ACTION_PATH}/publish_pr_previews.py" "${args[@]}"
     - name: Upload combined Pages artifact
       uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
       with:

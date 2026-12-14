@@ -8,22 +8,18 @@ on:
         required: false
         type: string
         default: manual.yml
-      python-version:
-        description: Python version to provision via setup-uv.
+      release-workflow:
+        description: Release workflow filename that produces the sealed main Pages artifact.
         required: false
         type: string
-        default: '3.12'
-      task-version:
-        description: Task CLI version to provision via setup-task.
-        required: false
-        type: string
-        default: '3.54.0'
+        default: release.yml
 permissions:
   contents: read
+  actions: read
   pages: write
   id-token: write
 concurrency:
-  group: pages-with-pr-previews
+  group: repository-manual-pages
   cancel-in-progress: false
 jobs:
   publish:
@@ -37,27 +33,12 @@ jobs:
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
-      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
-        with:
-          python-version: ${{ inputs.python-version }}
-          enable-cache: true
-      - uses: go-task/setup-task@a00fbb05ce67b35648be3c78cbc9fd85354c757e # v2.2.0
-        with:
-          version: ${{ inputs.task-version }}
-      - name: Install manual tools
-        run: task manual:setup
-      - name: Stage shared docs theme
-        uses: Living-Proof-Labs/living-proof-labs.github.io@feat/pr-preview-publishing
-        with:
-          destination: artifacts/manual/brand.css
-      - name: Build and verify main manual
-        run: |
-          task manual:build
-          task manual:verify
-      - name: Assemble main manual and PR previews
-        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@feat/pr-preview-publishing
+      - name: Assemble released main manual and PR previews
+        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@94c4fdcb60eb7ef2b230a7a8d573004cb0a2e8e1 # v1.3.0
         with:
           preview-workflow: ${{ inputs.preview-workflow }}
+          release-workflow: ${{ inputs.release-workflow }}
+          default-branch: ${{ github.event.repository.default_branch }}
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
