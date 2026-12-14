@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Assemble main manual with PR previews
+description: >-
+  Combines the verified main manual HTML directory with eligible same-repository
+  pull request previews under pr/<number>/ and uploads the GitHub Pages artifact.
+inputs:
+  main-dir:
+    description: Path to the built main manual HTML directory.
+    required: false
+    default: artifacts/manual/html
+  output-dir:
+    description: Path to the combined Pages output directory.
+    required: false
+    default: artifacts/pages-with-previews
+  preview-workflow:
+    description: Workflow filename that produces pr-preview-site artifacts.
+    required: false
+    default: manual.yml
+  token:
+    description: GitHub token with actions:read and contents:read.
+    required: false
+    default: ${{ github.token }}
+runs:
+  using: composite
+  steps:
+    - name: Assemble main docs and eligible PR previews
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.token }}
+        ACTION_PATH: ${{ github.action_path }}
+        MAIN_DIR: ${{ inputs.main-dir }}
+        OUTPUT_DIR: ${{ inputs.output-dir }}
+        PREVIEW_WORKFLOW: ${{ inputs.preview-workflow }}
+        TARGET_REPO: ${{ github.repository }}
+      run: |
+        set -euo pipefail
+        python3 "${ACTION_PATH}/publish_pr_previews.py" \
+          --repo "${TARGET_REPO}" \
+          --workflow "${PREVIEW_WORKFLOW}" \
+          --main-dir "${MAIN_DIR}" \
+          --output-dir "${OUTPUT_DIR}"
+    - name: Upload combined Pages artifact
+      uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
+      with:
+        path: ${{ inputs.output-dir }}
