@@ -320,6 +320,62 @@ def _write_outputs(values: dict[str, str]) -> None:
     print(lines, end="")
 
 
+def restore_release(
+    *,
+    repo: str,
+    workflow: str,
+    branch: str,
+    tag: str,
+    commit: str,
+    target: Path,
+    get_json: GetJson,
+    get_bytes: GetBytes,
+) -> None:
+    """Restore the exact main bundle built by the trusted release workflow."""
+    match = RELEASE_TAG.fullmatch(tag)
+    if not match or not SHA.fullmatch(commit):
+        raise ValueError("Invalid identity for the release manual")
+    base = f"{API}/repos/{repo}/actions"
+    encoded_workflow = urllib.parse.quote(workflow, safe="")
+    filters = urllib.parse.urlencode(
+        {"branch": branch, "head_sha": commit, "event": "push", "status": "success"}
+    )
+    runs = paginate(get_json, f"{base}/workflows/{encoded_workflow}/runs?{filters}", "workflow_runs")
+    for run in runs:
+        if (
+            run.get("head_sha") != commit
+            or run.get("head_branch") != branch
+            or run.get("event") != "push"
+            or run.get("conclusion") != "success"
+            or (run.get("head_repository") or {}).get("full_name") != repo
+        ):
+            continue
+        run_id, attempt = run["id"], run["run_attempt"]
+        name = f"github-pages-{tag}-{commit}-{run_id}-{attempt}"
+        artifacts = paginate(get_json, f"{base}/runs/{run_id}/artifacts", "artifacts")
+        for artifact in artifacts:
+            if artifact.get("name") != name or artifact.get("expired") is not False:
+                continue
+            if target.exists():
+                raise ValueError(f"Release destination already exists: {target}")
+            # Never reuse the release job's final combined 'github-pages' artifact:
+            # it already contains previews, which must be rebuilt from current PR heads.
+            zip_bytes = get_bytes(f"{base}/artifacts/{int(artifact['id'])}/zip")
+            with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+                safe_extract_tar_bytes(zf.read("artifact.tar"), target)
+            check_main_dir(target)
+            build = json.loads((target / "build.json").read_text(encoding="utf-8"))
+            if (
+                build.get("edition") != "release"
+                or build.get("version") != match.group(1)
+                or build.get("source_commit") != commit
+            ):
+                raise ValueError("Release bundle identity does not match its tag and commit")
+            print(f"Restored exact release Pages artifact {artifact['id']} for {tag}")
+            return
+    raise ValueError(f"Release bundle for {tag} is missing or expired; leave Pages unchanged")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -332,6 +388,11 @@ def main(argv: list[str] | None = None) -> int:
 
     release = sub.add_parser("resolve-release", help="Resolve the latest published release")
     release.add_argument("--repo", required=True, help="owner/repo")
+
+    restore = sub.add_parser("restore-release", help="Restore a published release Pages bundle")
+    for name in ("repo", "workflow", "branch", "tag", "commit"):
+        restore.add_argument(f"--{name}", required=True)
+    restore.add_argument("--target", required=True, type=Path)
 
     args = parser.parse_args(argv)
     token = os.environ.get("GITHUB_TOKEN", "")
@@ -346,6 +407,13 @@ def main(argv: list[str] | None = None) -> int:
         except NoReleaseError as exc:
             print(f"::notice::{exc}; nothing to publish yet")
             _write_outputs({"has-release": "false"})
+        return 0
+
+    if args.command == "restore-release":
+        restore_release(
+            repo=args.repo, workflow=args.workflow, branch=args.branch, tag=args.tag,
+            commit=args.commit, target=args.target, get_json=get_json, get_bytes=get_bytes,
+        )
         return 0
 
     assemble_site(args.repo, args.workflow, args.main_dir, args.output_dir, get_json, get_bytes)
