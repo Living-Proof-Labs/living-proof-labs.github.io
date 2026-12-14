@@ -29,7 +29,7 @@ jobs:
       (github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch')
     permissions:
       contents: read
-    uses: Living-Proof-Labs/release-action/.github/workflows/semantic-release-candidate.yml@d344c3ab5fd51db5529dde3e2f69bbc07a660320 # v1.5.0
+    uses: Living-Proof-Labs/release-action/.github/workflows/semantic-release-candidate.yml@23d1e0e5b80c0ecf01f842d31d3ec014431d038e # v1.5.1
     with:
       replay-tag: ${{ inputs.release_tag || '' }}
   # Release-first (#135), collaboration-guidelines docs/releases.md L99-103:
@@ -287,7 +287,7 @@ jobs:
           cp tools/release_git "$dir/git"
           chmod 0755 "$dir/git"
           echo "$dir" >> "$GITHUB_PATH"
-      - uses: Living-Proof-Labs/collaboration-guidelines/.github/actions/semantic-release@v10.0.11
+      - uses: Living-Proof-Labs/collaboration-guidelines/.github/actions/semantic-release@v10.0.15
         id: release
         with:
           token: ${{ github.token }}
@@ -505,7 +505,7 @@ jobs:
             echo "commit=$(jq -er .commit content.lock.json)"
             echo "manifest=$(jq -er .manifest_sha256 content.lock.json)"
           } >> "$GITHUB_OUTPUT"
-      - uses: Living-Proof-Labs/.github/actions/post-release-check@v1.11.7
+      - uses: Living-Proof-Labs/.github/actions/post-release-check@v1.11.10
         with:
           mode: live
           checkout: 'false'
