@@ -261,7 +261,7 @@ class DeployWorkflow(unittest.TestCase):
                       if 'semantic-release@' in step.get('uses', ''))
         self.assertEqual(writer['id'], 'release')
         self.assertRegex(writer['uses'],
-                         r'^Living-Proof-Labs/collaboration-guidelines/\.github/actions/semantic-release@v\d+\.\d+\.\d+$')
+                         r'^Living-Proof-Labs/release-action/\.github/actions/semantic-release@[0-9a-f]{40}$')
         self.assertEqual(writer['with'], {'token': '${{ github.token }}'})
         for job in (jobs['verify-transport'], deploy):
             self.assertEqual(job['env']['PUBLISHER_VERSION'], '${{ needs.build.outputs.artifact-version }}')
