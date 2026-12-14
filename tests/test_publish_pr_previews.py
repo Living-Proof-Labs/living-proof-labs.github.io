@@ -124,6 +124,7 @@ class FakeGitHub:
         self.refs: dict[str, dict] = {}
         self.tag_objects: dict[str, dict] = {}
         self.requests: list[str] = []
+        self.run_queries: list[dict] = []
 
     def get_json(self, url: str):
         self.requests.append(url)
@@ -139,9 +140,10 @@ class FakeGitHub:
         if path.endswith("/pulls"):
             return window(self.pulls)
         if "/actions/workflows/" in path and path.endswith("/runs"):
-            sha = query.get("head_sha", [None])[0]
-            runs = [r for r in self.runs if sha is None or r["head_sha"] == sha]
-            return {"workflow_runs": window(runs), "total_count": len(runs)}
+            # Deliberately ignore head_sha/event/status filters: the client must
+            # re-check every run itself, and the query is asserted separately.
+            self.run_queries.append(query)
+            return {"workflow_runs": window(self.runs), "total_count": len(self.runs)}
         match = re.search(r"/actions/runs/(\d+)/artifacts$", path)
         if match:
             items = self.artifacts.get(int(match.group(1)), [])
@@ -287,6 +289,27 @@ class AssembleSiteTests(unittest.TestCase):
         api.add_preview(22, SHA_A, {"index.html": b"x"}, repo="someone/fork")
         api.add_preview(23, SHA_B, {"index.html": b"stale head"})
         api.add_preview(24, SHA_A, {"index.html": b"x"}, expired=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            _, out, published = self._assemble(api, tmp)
+            self.assertEqual(published, [])
+            self.assertFalse((out / "pr" / "5").exists())
+
+    def test_run_lookup_asks_for_exact_head_successful_pull_request_runs(self) -> None:
+        api = FakeGitHub()
+        api.add_pr(5, SHA_A)
+        api.add_preview(40, SHA_A, {"index.html": b"x"})
+        with tempfile.TemporaryDirectory() as tmp:
+            self._assemble(api, tmp)
+        self.assertTrue(api.run_queries)
+        for query in api.run_queries:
+            self.assertEqual(query.get("head_sha"), [SHA_A])
+            self.assertEqual(query.get("event"), ["pull_request"])
+            self.assertEqual(query.get("status"), ["success"])
+
+    def test_run_for_another_head_is_rejected_even_if_the_server_returns_it(self) -> None:
+        api = FakeGitHub()
+        api.add_pr(5, SHA_A)
+        api.add_preview(41, SHA_B, {"index.html": b"other head"})
         with tempfile.TemporaryDirectory() as tmp:
             _, out, published = self._assemble(api, tmp)
             self.assertEqual(published, [])

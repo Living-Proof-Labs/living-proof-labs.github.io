@@ -151,8 +151,11 @@ Rules the pieces enforce together:
    concurrency group `repository-manual-pages` (cancel-in-progress is off) and
    assembles *main plus the current open previews* inside that lock. A release's own
    deploy job calls the same `publish-pr-previews` action on its release artifact, so a release
-   keeps the open previews and a preview run keeps the release. Because every deploy
-   is a full reconstruction, a run replaced while waiting loses nothing.
+   keeps the open previews and a preview run keeps the release. Every deploy is a full
+   reconstruction, so content is never lost. GitHub keeps only one pending job per
+   concurrency group, though, so a newer preview run can cancel a pending release
+   deploy run; that run then shows cancelled, and the next deploy republishes the
+   same release.
 4. **No branch deploys over main.** The deployer only runs on the default branch
    (`workflow_run` always does), and the `github-pages` environment must stay limited
    to `main`.
