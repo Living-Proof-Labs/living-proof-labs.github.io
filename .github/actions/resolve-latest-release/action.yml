@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Resolve the latest published release
+description: >-
+  Reports the tag, version and exact commit of the repository's latest published
+  release, so main documentation is always rebuilt from a release and never from a
+  branch. has-release is 'false' when the repository has no published release yet.
+inputs:
+  token:
+    description: GitHub token with contents:read.
+    required: false
+    default: ${{ github.token }}
+outputs:
+  has-release:
+    description: "'true' when a published release exists."
+    value: ${{ steps.resolve.outputs.has-release }}
+  tag:
+    description: Release tag (vX.Y.Z).
+    value: ${{ steps.resolve.outputs.tag }}
+  version:
+    description: Release version without the leading v.
+    value: ${{ steps.resolve.outputs.version }}
+  commit:
+    description: Exact 40-character commit the tag points at.
+    value: ${{ steps.resolve.outputs.commit }}
+runs:
+  using: composite
+  steps:
+    - name: Resolve the latest release
+      id: resolve
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.token }}
+        ACTION_PATH: ${{ github.action_path }}
+        TARGET_REPO: ${{ github.repository }}
+      run: |
+        set -euo pipefail
+        python3 "${ACTION_PATH}/../publish-pr-previews/publish_pr_previews.py" \
+          resolve-release --repo "${TARGET_REPO}"

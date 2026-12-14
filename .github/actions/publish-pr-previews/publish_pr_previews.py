@@ -1,5 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Combine the verified main manual with eligible same-repository PR previews."""
+"""Assemble a repository's GitHub Pages site: main manual plus open-PR previews.
+
+The site is always the *main* manual (supplied by the caller from a release) plus
+one `pr/<number>/` directory per open, same-repository pull request whose
+preview workflow succeeded for the exact current head commit. Nothing here builds
+main, and a preview can never write outside its own `pr/<number>/` directory.
+
+Subcommands:
+  assemble         copy --main-dir and add previews into --output-dir
+  resolve-release  print the latest published release (tag, version, commit)
+"""
 
 from __future__ import annotations
 
@@ -8,6 +18,7 @@ import html
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import tarfile
@@ -15,8 +26,23 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+
+API = "https://api.github.com"
+PREVIEW_ARTIFACT = "pr-preview-site"
+PAGE_SIZE = 100
+MAX_PAGES = 30
+RELEASE_TAG = re.compile(r"^v(\d+\.\d+\.\d+)$")
+SHA = re.compile(r"^[0-9a-f]{40}$")
+
+GetJson = Callable[[str], Any]
+GetBytes = Callable[[str], bytes]
+
+
+class NoReleaseError(RuntimeError):
+    """The repository has no published (non-draft, non-prerelease) release."""
 
 
 class _NoAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -30,16 +56,12 @@ class _NoAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoAuthRedirectHandler)
 
 
-def _github_request(
-    url: str,
-    token: str,
-    accept: str = "application/vnd.github+json",
-) -> bytes:
+def _github_request(url: str, token: str) -> bytes:
     req = urllib.request.Request(
         url,
         headers={
             "Authorization": f"Bearer {token}",
-            "Accept": accept,
+            "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
             "User-Agent": "living-proof-labs-pr-preview-publisher",
         },
@@ -48,8 +70,27 @@ def _github_request(
         return resp.read()
 
 
-def _github_json(url: str, token: str) -> Any:
-    return json.loads(_github_request(url, token).decode("utf-8"))
+def make_client(token: str) -> tuple[GetJson, GetBytes]:
+    def get_json(url: str) -> Any:
+        return json.loads(_github_request(url, token).decode("utf-8"))
+
+    def get_bytes(url: str) -> bytes:
+        return _github_request(url, token)
+
+    return get_json, get_bytes
+
+
+def paginate(get_json: GetJson, url: str, key: str | None = None) -> list[Any]:
+    """Return every item of a paginated list endpoint; never silently truncate."""
+    sep = "&" if "?" in url else "?"
+    items: list[Any] = []
+    for page in range(1, MAX_PAGES + 1):
+        data = get_json(f"{url}{sep}per_page={PAGE_SIZE}&page={page}")
+        batch = data if key is None else data.get(key, [])
+        items.extend(batch)
+        if len(batch) < PAGE_SIZE:
+            return items
+    raise RuntimeError(f"More than {MAX_PAGES * PAGE_SIZE} items at {url}; refusing to truncate")
 
 
 def safe_extract_tar_bytes(tar_bytes: bytes, target_dir: Path) -> None:
@@ -102,32 +143,35 @@ def is_same_repo_pr(pr: dict[str, Any], repo: str) -> bool:
     return head_repo.get("full_name") == repo
 
 
-def find_matching_run_id(
-    repo: str,
-    workflow: str,
-    head_sha: str,
-    token: str,
-) -> int | None:
-    """Find the latest successful workflow run for the exact head_sha."""
-    encoded_workflow = urllib.parse.quote(workflow, safe="")
-    url = (
-        f"https://api.github.com/repos/{repo}/actions/workflows/"
-        f"{encoded_workflow}/runs?head_sha={head_sha}&status=completed&per_page=20"
+def is_trusted_preview_run(run: dict[str, Any], repo: str, head_sha: str) -> bool:
+    """A preview run counts only if it was a successful same-repo pull_request run of this head."""
+    head_repo = (run.get("head_repository") or {}).get("full_name")
+    return (
+        run.get("head_sha") == head_sha
+        and run.get("conclusion") == "success"
+        and run.get("event") == "pull_request"
+        and head_repo == repo
     )
-    data = _github_json(url, token)
-    for run in data.get("workflow_runs", []):
-        if run.get("head_sha") == head_sha and run.get("conclusion") == "success":
-            return int(run["id"])
-    return None
 
 
-def find_preview_artifact_url(repo: str, run_id: int, token: str) -> str | None:
-    """Find the pr-preview-site artifact download URL for a workflow run."""
-    url = f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/artifacts?per_page=50"
-    data = _github_json(url, token)
-    for artifact in data.get("artifacts", []):
-        if artifact.get("name") == "pr-preview-site" and not artifact.get("expired", False):
-            return str(artifact["archive_download_url"])
+def find_preview_artifact_url(
+    get_json: GetJson, repo: str, workflow: str, head_sha: str
+) -> str | None:
+    """Return the archive URL of the newest valid preview artifact for exactly head_sha."""
+    encoded_workflow = urllib.parse.quote(workflow, safe="")
+    runs_url = (
+        f"{API}/repos/{repo}/actions/workflows/{encoded_workflow}/runs"
+        f"?head_sha={head_sha}&event=pull_request&status=success"
+    )
+    runs = paginate(get_json, runs_url, "workflow_runs")
+    candidates = [run for run in runs if is_trusted_preview_run(run, repo, head_sha)]
+    for run in sorted(candidates, key=lambda r: (int(r["id"]), int(r.get("run_attempt") or 1)), reverse=True):
+        artifacts_url = (
+            f"{API}/repos/{repo}/actions/runs/{int(run['id'])}/artifacts?name={PREVIEW_ARTIFACT}"
+        )
+        for artifact in paginate(get_json, artifacts_url, "artifacts"):
+            if artifact.get("name") == PREVIEW_ARTIFACT and not artifact.get("expired", False):
+                return str(artifact["archive_download_url"])
     return None
 
 
@@ -174,60 +218,61 @@ def render_pr_index_html(repo: str, previews: list[dict[str, Any]]) -> str:
 """
 
 
-def publish_previews(
+def check_main_dir(main_dir: Path) -> None:
+    """Refuse to assemble a site whose main content is missing or collides with previews."""
+    if not (main_dir / "index.html").is_file():
+        raise ValueError(f"Main manual {main_dir} has no index.html; refusing to publish")
+    if (main_dir / "pr").exists():
+        raise ValueError(f"Main manual {main_dir} already has a pr/ entry; it is reserved for previews")
+
+
+def assemble_site(
     repo: str,
     workflow: str,
     main_dir: Path,
     output_dir: Path,
-    token: str,
+    get_json: GetJson,
+    get_bytes: GetBytes,
 ) -> list[dict[str, Any]]:
-    """Assemble main_dir and eligible PR previews into output_dir."""
+    """Copy main_dir unchanged into output_dir and add eligible previews under pr/<number>/."""
+    check_main_dir(main_dir)
     if output_dir.exists():
         shutil.rmtree(output_dir)
     shutil.copytree(main_dir, output_dir)
 
-    pulls_url = f"https://api.github.com/repos/{repo}/pulls?state=open&per_page=100"
-    pulls = _github_json(pulls_url, token)
+    pulls = paginate(get_json, f"{API}/repos/{repo}/pulls?state=open")
 
     published: list[dict[str, Any]] = []
     for pr in pulls:
         number = pr.get("number")
-        if not is_same_repo_pr(pr, repo):
+        if not isinstance(number, int) or not is_same_repo_pr(pr, repo):
             print(f"Skipping PR #{number}: not an open same-repository PR", file=sys.stderr)
             continue
 
-        head_sha = pr["head"]["sha"]
+        head_sha = str((pr.get("head") or {}).get("sha") or "")
+        if not SHA.match(head_sha):
+            print(f"Skipping PR #{number}: unexpected head sha", file=sys.stderr)
+            continue
+        pr_dir = output_dir / "pr" / str(number)
         try:
-            run_id = find_matching_run_id(repo, workflow, head_sha, token)
-            if run_id is None:
-                print(
-                    f"Skipping PR #{number}: no successful {workflow} run for {head_sha[:7]}",
-                    file=sys.stderr,
-                )
-                continue
-
-            artifact_url = find_preview_artifact_url(repo, run_id, token)
+            artifact_url = find_preview_artifact_url(get_json, repo, workflow, head_sha)
             if artifact_url is None:
                 print(
-                    f"Skipping PR #{number}: no valid pr-preview-site artifact on run {run_id}",
+                    f"Skipping PR #{number}: no successful {workflow} preview for {head_sha[:7]}",
                     file=sys.stderr,
                 )
                 continue
-
-            zip_bytes = _github_request(artifact_url, token, accept="application/vnd.github+json")
-            pr_dir = output_dir / "pr" / str(number)
-            extract_preview_from_zip(zip_bytes, pr_dir)
+            extract_preview_from_zip(get_bytes(artifact_url), pr_dir)
             published.append(
                 {
-                    "number": int(number),
+                    "number": number,
                     "title": str(pr.get("title") or f"Pull Request #{number}"),
-                    "sha": str(head_sha),
+                    "sha": head_sha,
                 }
             )
             print(f"Published PR #{number} ({head_sha[:7]}) to pr/{number}/")
         except (urllib.error.URLError, ValueError, zipfile.BadZipFile, tarfile.TarError) as exc:
             print(f"Warning: failed to publish PR #{number}: {exc}", file=sys.stderr)
-            pr_dir = output_dir / "pr" / str(number)
             if pr_dir.exists():
                 shutil.rmtree(pr_dir)
 
@@ -237,26 +282,73 @@ def publish_previews(
     return published
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repo", required=True, help="owner/repo")
-    parser.add_argument("--workflow", default="manual.yml", help="Preview workflow filename")
-    parser.add_argument("--main-dir", required=True, type=Path, help="Built main HTML directory")
-    parser.add_argument("--output-dir", required=True, type=Path, help="Combined Pages directory")
-    args = parser.parse_args()
+def resolve_latest_release(get_json: GetJson, repo: str) -> dict[str, str]:
+    """Return {tag, version, commit} of the latest published release, or raise NoReleaseError."""
+    try:
+        release = get_json(f"{API}/repos/{repo}/releases/latest")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise NoReleaseError(f"{repo} has no published release") from exc
+        raise
+    if release.get("draft") or release.get("prerelease"):
+        raise ValueError("The latest release is a draft or prerelease")
+    tag = str(release.get("tag_name") or "")
+    match = RELEASE_TAG.match(tag)
+    if not match:
+        raise ValueError(f"Latest release tag {tag!r} is not vX.Y.Z")
 
+    ref = get_json(f"{API}/repos/{repo}/git/ref/tags/{urllib.parse.quote(tag, safe='')}")
+    obj = ref.get("object") or {}
+    for _ in range(3):  # peel annotated tags
+        if obj.get("type") == "commit":
+            break
+        if obj.get("type") != "tag":
+            raise ValueError(f"Tag {tag} points at a {obj.get('type')!r}, not a commit")
+        obj = get_json(f"{API}/repos/{repo}/git/tags/{obj['sha']}").get("object") or {}
+    commit = str(obj.get("sha") or "")
+    if obj.get("type") != "commit" or not SHA.match(commit):
+        raise ValueError(f"Could not resolve tag {tag} to a commit")
+    return {"tag": tag, "version": match.group(1), "commit": commit}
+
+
+def _write_outputs(values: dict[str, str]) -> None:
+    path = os.environ.get("GITHUB_OUTPUT")
+    lines = "".join(f"{key}={value}\n" for key, value in values.items())
+    if path:
+        with open(path, "a", encoding="utf-8") as out:
+            out.write(lines)
+    print(lines, end="")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    assemble = sub.add_parser("assemble", help="Assemble main manual plus open-PR previews")
+    assemble.add_argument("--repo", required=True, help="owner/repo")
+    assemble.add_argument("--workflow", default="manual.yml", help="Preview workflow filename")
+    assemble.add_argument("--main-dir", required=True, type=Path, help="Main manual HTML directory")
+    assemble.add_argument("--output-dir", required=True, type=Path, help="Combined Pages directory")
+
+    release = sub.add_parser("resolve-release", help="Resolve the latest published release")
+    release.add_argument("--repo", required=True, help="owner/repo")
+
+    args = parser.parse_args(argv)
     token = os.environ.get("GITHUB_TOKEN", "")
     if not token:
         print("GITHUB_TOKEN environment variable is required", file=sys.stderr)
         return 1
+    get_json, get_bytes = make_client(token)
 
-    publish_previews(
-        repo=args.repo,
-        workflow=args.workflow,
-        main_dir=args.main_dir,
-        output_dir=args.output_dir,
-        token=token,
-    )
+    if args.command == "resolve-release":
+        try:
+            _write_outputs({"has-release": "true", **resolve_latest_release(get_json, args.repo)})
+        except NoReleaseError as exc:
+            print(f"::notice::{exc}; nothing to publish yet")
+            _write_outputs({"has-release": "false"})
+        return 0
+
+    assemble_site(args.repo, args.workflow, args.main_dir, args.output_dir, get_json, get_bytes)
     return 0
 
 
