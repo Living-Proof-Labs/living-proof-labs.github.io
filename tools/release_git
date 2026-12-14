@@ -205,7 +205,13 @@ allow_check_ref_format() {
 }
 
 allow_config() {
-  [[ $# -eq 3 && "$1" == config && "$2" == --get && "$3" == remote.origin.url ]]
+  if [[ $# -eq 3 && "$1" == config && "$2" == --get && "$3" == remote.origin.url ]]; then
+    return 0
+  fi
+  if [[ $# -eq 5 && "$1" == config && "$2" == --global && "$3" == --add && "$4" == safe.directory && -n "$5" ]]; then
+    return 0
+  fi
+  return 1
 }
 
 # Neither semantic-release 25.0.9 nor the v9.9.12 writer passes -C or --git-dir.
