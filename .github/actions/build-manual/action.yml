@@ -114,6 +114,20 @@ runs:
         path: artifacts/manual/
         retention-days: 14
         if-no-files-found: error
+    - name: Archive pull request preview site
+      if: ${{ !cancelled() && inputs.mode == 'preview' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        tar --directory artifacts/manual/html --create --file "${RUNNER_TEMP}/pr-preview.tar" .
+    - name: Upload pull request preview site
+      if: ${{ !cancelled() && inputs.mode == 'preview' }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: pr-preview-site
+        path: ${{ runner.temp }}/pr-preview.tar
+        retention-days: 14
+        if-no-files-found: error
     - name: Archive accepted Pages bytes
       id: pages-name
       if: ${{ inputs.mode == 'release' }}
