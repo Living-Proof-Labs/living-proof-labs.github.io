@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 name: Assemble main manual with PR previews
 description: >-
-  Combines the verified main manual HTML directory with eligible same-repository
-  pull request previews under pr/<number>/ and uploads the GitHub Pages artifact.
+  Copies the supplied main manual HTML directory unchanged and adds a pr/<number>/
+  preview for every open same-repository pull request whose preview workflow
+  succeeded for its current head commit, then uploads the GitHub Pages artifact.
+  The main directory must come from a release; this action never builds main.
+  Call it only inside the repository's single Pages deployment lock
+  (concurrency group repository-manual-pages) and deploy the result with
+  actions/deploy-pages in the same job.
 inputs:
   main-dir:
-    description: Path to the built main manual HTML directory.
+    description: Path to the release manual HTML directory to publish as main.
     required: false
     default: artifacts/manual/html
   output-dir:
@@ -23,7 +28,7 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Assemble main docs and eligible PR previews
+    - name: Assemble the release manual and open PR previews
       shell: bash
       env:
         GITHUB_TOKEN: ${{ inputs.token }}
@@ -34,7 +39,7 @@ runs:
         TARGET_REPO: ${{ github.repository }}
       run: |
         set -euo pipefail
-        python3 "${ACTION_PATH}/publish_pr_previews.py" \
+        python3 "${ACTION_PATH}/publish_pr_previews.py" assemble \
           --repo "${TARGET_REPO}" \
           --workflow "${PREVIEW_WORKFLOW}" \
           --main-dir "${MAIN_DIR}" \

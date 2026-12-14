@@ -121,6 +121,55 @@ current-main release tag as the workflow's `release_tag`; no tag is created.
 Rerun all jobs if a partial rerun retained an earlier attempt's version plan
 or artifact. No old attempt's artifact is reused.
 
+## Repository manuals and PR previews
+
+Repositories publish their own manual under `docs.livingprooflabs.com/<repo>/`
+through the shared pieces in `.github/`:
+
+- `.github/actions/build-manual` builds and verifies a repository manual, in
+  `preview` mode for pull requests and `release` mode for a release.
+- `.github/workflows/publish-pr-previews.yml` is the one reusable deployer for the
+  preview feature, called from a thin caller workflow in each repository (it runs on
+  `workflow_run` of that repository's pull-request manual workflow).
+- `.github/actions/publish-pr-previews` assembles a Pages site from a main manual
+  plus previews; `.github/actions/resolve-latest-release` names the release to use.
+
+Rules the pieces enforce together:
+
+1. **Main is always a release.** Main content is the manual built from the latest
+   published release tag, at that tag's exact commit, with the release version and
+   commit as its identity (`version.html` reads the release, never "candidate" or
+   "development"). A pull-request run never builds, edits or redeploys main from its
+   branch. With no published release the deployer publishes nothing.
+2. **Previews are additive.** A preview is the `pr-preview-site` artifact of the
+   successful `pull_request` run of the preview workflow for a same-repository PR's
+   exact current head commit, extracted only under `pr/<number>/`. Fork PRs, stale
+   heads, failed, expired or non-PR runs are skipped. Open PRs and artifacts are
+   listed with full pagination; a listing that would be truncated fails the run.
+   A closed PR has no preview in the next assembly, so it is dropped.
+3. **One deployer lock.** Every deployment of a repository's site runs inside the
+   concurrency group `repository-manual-pages` (cancel-in-progress is off) and
+   assembles *main plus the current open previews* inside that lock. A release's own
+   deploy job calls the same `publish-pr-previews` action on its release artifact, so a release
+   keeps the open previews and a preview run keeps the release. Every deploy is a full
+   reconstruction, so content is never lost. GitHub keeps only one pending job per
+   concurrency group, though, so a newer preview run can cancel a pending release
+   deploy run; that run then shows cancelled, and the next deploy republishes the
+   same release.
+4. **No branch deploys over main.** The deployer only runs on the default branch
+   (`workflow_run` always does), and the `github-pages` environment must stay limited
+   to `main`.
+5. **Least token scope.** `contents: read`, `actions: read` (to read runs and
+   artifacts), `pages: write` and `id-token: write` (deploy only). It never writes
+   pull requests or comments.
+
+The caller needs `actions: read` in its own `permissions` because a reusable workflow
+cannot exceed its caller. Closing a PR is handled by running the pull-request manual
+workflow on `closed` (its job skips) so `workflow_run` republishes without that
+PR; no `pull_request_target` trigger is used. Pin the caller to a commit of this
+repository; the shared workflow pins its own helper actions to a commit of this
+repository too, so changing a helper means a follow-up bump of that pin.
+
 ## Compatibility and rollback
 
 Keep `/vision.html`, `/#published-manuals`, `/#livingproof`, and prior section anchors
