@@ -11,6 +11,11 @@ on:
         required: false
         type: string
         default: manual.yml
+      release-workflow:
+        description: Use this release workflow's exact Pages artifact as main instead of rebuilding.
+        required: false
+        type: string
+        default: ''
       python-version:
         description: Python version to provision via setup-uv.
         required: false
@@ -33,7 +38,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     # One lock for every deployment of this repository's site, shared with the
-    # release deploy job. Each run rebuilds the whole site inside the lock, so a
+    # release deploy job. Each run assembles the whole site inside the lock, so a
     # run replaced while waiting loses nothing.
     concurrency:
       group: repository-manual-pages
@@ -46,13 +51,13 @@ jobs:
         id: release
         uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/resolve-latest-release@7ca09a9c2b87a807fe52f5ab7da0a179db8d055b
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        if: steps.release.outputs.has-release == 'true'
+        if: steps.release.outputs.has-release == 'true' && inputs.release-workflow == ''
         with:
           ref: refs/tags/${{ steps.release.outputs.tag }}
           fetch-depth: 0
           persist-credentials: false
       - name: Require the exact release source and keep its identity in scope
-        if: steps.release.outputs.has-release == 'true'
+        if: steps.release.outputs.has-release == 'true' && inputs.release-workflow == ''
         env:
           RELEASE_VERSION: ${{ steps.release.outputs.version }}
           RELEASE_COMMIT: ${{ steps.release.outputs.commit }}
@@ -64,7 +69,7 @@ jobs:
             echo "SOURCE_COMMIT=$RELEASE_COMMIT"
           } >> "$GITHUB_ENV"
       - name: Build main from the release
-        if: steps.release.outputs.has-release == 'true'
+        if: steps.release.outputs.has-release == 'true' && inputs.release-workflow == ''
         uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/build-manual@7ca09a9c2b87a807fe52f5ab7da0a179db8d055b
         with:
           mode: release
@@ -75,9 +80,12 @@ jobs:
           task-version: ${{ inputs.task-version }}
       - name: Assemble the release manual with open PR previews
         if: steps.release.outputs.has-release == 'true'
-        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@7ca09a9c2b87a807fe52f5ab7da0a179db8d055b
+        uses: $/.github/actions/publish-pr-previews
         with:
           preview-workflow: ${{ inputs.preview-workflow }}
+          release-workflow: ${{ inputs.release-workflow }}
+          release-tag: ${{ steps.release.outputs.tag }}
+          release-commit: ${{ steps.release.outputs.commit }}
       - name: Deploy to GitHub Pages
         id: deployment
         if: steps.release.outputs.has-release == 'true'
