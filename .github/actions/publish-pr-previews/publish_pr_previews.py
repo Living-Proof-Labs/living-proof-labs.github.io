@@ -19,6 +19,17 @@ from pathlib import Path
 from typing import Any
 
 
+class _NoAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None:
+            new_req.remove_header("Authorization")
+        return new_req
+
+
+_OPENER = urllib.request.build_opener(_NoAuthRedirectHandler)
+
+
 def _github_request(
     url: str,
     token: str,
@@ -33,7 +44,7 @@ def _github_request(
             "User-Agent": "living-proof-labs-pr-preview-publisher",
         },
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    with _OPENER.open(req, timeout=30) as resp:
         return resp.read()
 
 
