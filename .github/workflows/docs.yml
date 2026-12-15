@@ -44,7 +44,7 @@ jobs:
       PUBLISHER_SHA: ${{ github.sha }}
       PUBLISHER_BUILD: development
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
@@ -88,7 +88,7 @@ jobs:
       PUBLISHER_VERSION: ${{ github.event_name == 'push' && needs.release.outputs.version || needs.version.outputs.semver-version }}
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
@@ -152,7 +152,7 @@ jobs:
                       status = 'FAIL' if case.find('failure') is not None else 'PASS'
                       out.write(f"| {case.attrib['name']} | {status} |\n")
           PY
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
           name: root-documentation-review-${{ github.run_attempt }}
@@ -174,7 +174,7 @@ jobs:
       github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: root-documentation-review-${{ github.run_attempt }}
           path: verified
@@ -267,7 +267,7 @@ jobs:
       commit: ${{ steps.release.outputs.commit }}
       release-url: ${{ steps.release.outputs.release-url }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
@@ -338,7 +338,7 @@ jobs:
             echo 'current=false' >> "$GITHUB_OUTPUT"
             echo 'Skipped stale source revision.' >> "$GITHUB_STEP_SUMMARY"
           fi
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: steps.freshness.outputs.current == 'true'
         with:
           name: root-documentation-review-${{ github.run_attempt }}
@@ -386,7 +386,7 @@ jobs:
           set -euo pipefail
           digest=$(sha256sum "$RUNNER_TEMP/artifact.tar")
           echo "tar-sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.freshness.outputs.current == 'true'
         id: pages-artifact
         with:
@@ -407,7 +407,7 @@ jobs:
         id: pages-id-first
         if: steps.freshness.outputs.current == 'true'
         continue-on-error: true
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ steps.pages-artifact.outputs.artifact-id }}
           path: ${{ runner.temp }}/publisher-pages-id-first
@@ -417,7 +417,7 @@ jobs:
       - name: Retry read by ID once
         id: pages-id-retry
         if: steps.freshness.outputs.current == 'true' && steps.pages-id-first.outcome == 'failure'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ steps.pages-artifact.outputs.artifact-id }}
           path: ${{ runner.temp }}/publisher-pages-id-retry
@@ -425,7 +425,7 @@ jobs:
         id: pages-name-first
         if: steps.freshness.outputs.current == 'true'
         continue-on-error: true
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: github-pages-${{ github.run_attempt }}
           path: ${{ runner.temp }}/publisher-pages-name-first
@@ -435,7 +435,7 @@ jobs:
       - name: Retry read by name once
         id: pages-name-retry
         if: steps.freshness.outputs.current == 'true' && steps.pages-name-first.outcome == 'failure'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: github-pages-${{ github.run_attempt }}
           path: ${{ runner.temp }}/publisher-pages-name-retry
@@ -470,7 +470,7 @@ jobs:
             echo 'Main advanced during artifact readback; refusing to deploy.' >&2
             exit 1
           fi
-      - uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e
+      - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
         if: steps.freshness.outputs.current == 'true'
         id: deployment
         with:
@@ -493,7 +493,7 @@ jobs:
         env:
           DEPLOY_RESULT: ${{ needs.deploy.result }}
         run: test "$DEPLOY_RESULT" = success
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false

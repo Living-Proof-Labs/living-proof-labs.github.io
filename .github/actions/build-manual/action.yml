@@ -74,7 +74,7 @@ runs:
             ;;
         esac
     - name: Set up uv and Python
-      uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       with:
         python-version: ${{ inputs.python-version }}
         enable-cache: true
@@ -112,7 +112,7 @@ runs:
       run: task manual:verify
     - name: Upload pull request manual preview
       if: ${{ !cancelled() && inputs.mode == 'preview' }}
-      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: repository-manual-preview-${{ github.run_attempt }}
         path: artifacts/manual/
@@ -126,7 +126,7 @@ runs:
         tar --directory artifacts/manual/html --create --file "${RUNNER_TEMP}/pr-preview.tar" .
     - name: Upload pull request preview site
       if: ${{ !cancelled() && inputs.mode == 'preview' }}
-      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: pr-preview-site
         path: ${{ runner.temp }}/pr-preview.tar
@@ -147,7 +147,7 @@ runs:
     - name: Upload Pages artifact
       id: pages
       if: ${{ inputs.mode == 'release' }}
-      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: ${{ steps.pages-name.outputs.name }}
         path: ${{ runner.temp }}/artifact.tar
