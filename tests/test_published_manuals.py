@@ -29,13 +29,32 @@ def directory_rows(page, markup):
                 cell => cell.textContent.trim()).join('|') === 'Project|Description|Repository|Manual')
                 tables.push(el);
         }
-        if (tables.length !== 1) throw Error('Expected one project directory table');
-        return Array.from(tables[0].tBodies).flatMap(body => Array.from(body.rows, row =>
-            Array.from(row.cells, cell => ({
-                text: cell.textContent.trim(),
-                links: Array.from(cell.querySelectorAll('a'), a => a.getAttribute('href'))
-            }))
-        ));
+        if (tables.length === 1) {
+            return Array.from(tables[0].tBodies).flatMap(body => Array.from(body.rows, row =>
+                Array.from(row.cells, cell => ({
+                    text: cell.textContent.trim(),
+                    links: Array.from(cell.querySelectorAll('a'), a => a.getAttribute('href'))
+                }))
+            ));
+        }
+        const items = [];
+        for (let el = start.nextElementSibling; el && !el.matches('h2'); el = el.nextElementSibling) {
+            if (el.matches('ul')) {
+                for (const li of el.querySelectorAll('li')) {
+                    const links = Array.from(li.querySelectorAll('a'), a => a.getAttribute('href'));
+                    const gh = links.filter(h => /^https:\/\/github\.com\/Living-Proof-Labs\/[^/]+$/.test(h));
+                    const docs = links.filter(h => !gh.includes(h));
+                    items.push([
+                        { text: li.textContent.trim(), links: [] },
+                        { text: '', links: [] },
+                        { text: '', links: gh },
+                        { text: li.textContent.trim(), links: docs },
+                    ]);
+                }
+            }
+        }
+        if (items.length === 0) throw Error('Expected project directory table or list');
+        return items;
     }""", markup)
 
 
