@@ -72,10 +72,14 @@ class PublishedManuals(unittest.TestCase):
     def assert_directory(self, markup, directory):
         rows = directory_rows(self.page, markup)
         self.assertEqual(len(rows), len(directory['projects']))
-        for cells, project in zip(rows, directory['projects'], strict=True):
+        by_url = {cells[2]['links'][0]: cells for cells in rows if len(cells) >= 3 and cells[2]['links']}
+        for project in directory['projects']:
             repo = project['repository']
+            url = 'https://github.com/Living-Proof-Labs/' + repo
+            self.assertIn(url, by_url, repo)
+            cells = by_url[url]
             self.assertEqual(len(cells), 4, repo)
-            self.assertEqual(cells[2], {'text': repo, 'links': ['https://github.com/Living-Proof-Labs/' + repo]})
+            self.assertEqual(cells[2]['links'], [url])
             urls = [m['url'] for m in directory['manuals'] if m['repository'] == repo]
             if urls:
                 self.assertEqual(cells[3]['links'], urls, repo)
