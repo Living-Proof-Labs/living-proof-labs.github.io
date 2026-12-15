@@ -17,6 +17,9 @@
   "packageRules": [
     {
       "description": "Content lock updates require refreshing manifest_sha256 and reviewing the projected pages before merge.",
+      "matchManagers": [
+        "custom.regex"
+      ],
       "matchPackageNames": [
         "Living-Proof-Labs/.github"
       ],

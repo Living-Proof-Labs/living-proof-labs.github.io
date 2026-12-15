@@ -33,6 +33,7 @@ class RenovateContent(unittest.TestCase):
         rules = [r for r in config.get('packageRules', [])
                  if 'Living-Proof-Labs/.github' in r.get('matchPackageNames', [])]
         self.assertEqual(len(rules), 1)
+        self.assertEqual(rules[0].get('matchManagers'), ['custom.regex'])
         self.assertIs(rules[0].get('automerge'), False)
         self.assertIs(rules[0].get('platformAutomerge'), False)
 
