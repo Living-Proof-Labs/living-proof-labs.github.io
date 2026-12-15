@@ -49,7 +49,7 @@ jobs:
     steps:
       - name: Find the latest published release
         id: release
-        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/resolve-latest-release@7ca09a9c2b87a807fe52f5ab7da0a179db8d055b
+        uses: $/.github/actions/resolve-latest-release
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.release.outputs.has-release == 'true' && inputs.release-workflow == ''
         with:
@@ -70,7 +70,7 @@ jobs:
           } >> "$GITHUB_ENV"
       - name: Build main from the release
         if: steps.release.outputs.has-release == 'true' && inputs.release-workflow == ''
-        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/build-manual@7ca09a9c2b87a807fe52f5ab7da0a179db8d055b
+        uses: $/.github/actions/build-manual
         with:
           mode: release
           version: ${{ steps.release.outputs.version }}

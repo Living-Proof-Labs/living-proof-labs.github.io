@@ -44,7 +44,11 @@ class BuildManualActionTests(unittest.TestCase):
                 if not (stripped.startswith('uses:') or stripped.startswith('- uses:')):
                     continue
                 target = stripped.split('uses:', 1)[1].strip()
-                if target.startswith(('./', '$/', 'Living-Proof-Labs/')):
+                if target.startswith(('./', '$/')):
+                    continue
+                if target.startswith('Living-Proof-Labs/living-proof-labs.github.io/'):
+                    self.fail(f'{path.relative_to(ROOT)}:{lineno} must use same-repo $/ instead of self-pinning: {line!r}')
+                if target.startswith('Living-Proof-Labs/'):
                     continue
                 match = USES_RE.match(line)
                 self.assertIsNotNone(

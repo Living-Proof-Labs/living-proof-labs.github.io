@@ -317,7 +317,6 @@ class DeployWorkflow(unittest.TestCase):
         self.assertEqual(steps[-3]['name'], 'Require matching ID and name readback of the exact tar')
         self.assertEqual(steps[-1]['id'], 'deployment')
         expected_name = upload['with']['name']
-        self.assertEqual(steps[-3]['env']['EXPECTED_NAME'], expected_name)
         self.assertEqual(steps[-1]['with']['artifact_name'], expected_name)
         self.assertTrue(all(step.get('if', '').startswith(fresh)
                             for step in steps[steps.index(upload) - 1:]))
@@ -380,7 +379,7 @@ class DeployWorkflow(unittest.TestCase):
         steps = self.workflow['jobs']['deploy']['steps']
         record = next(step['run'] for step in steps if step.get('id') == 'pages-package')
         check = steps[-3]['run']
-        for kind in ('exact', 'missing', 'wrong-id-bytes', 'wrong-name-bytes', 'wrong-attempt-name'):
+        for kind in ('exact', 'missing', 'wrong-id-bytes', 'wrong-name-bytes'):
             with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
                 work = Path(tmp)
                 (work / 'artifact.tar').write_bytes(b'verified sealed tar')
@@ -390,18 +389,16 @@ class DeployWorkflow(unittest.TestCase):
                 key, digest = output.read_text().strip().split('=', 1)
                 self.assertEqual(key, 'tar-sha256')
                 self.assertEqual(digest, hashlib.sha256(b'verified sealed tar').hexdigest())
-                name = 'github-pages-2'
                 by_id, by_name = work / 'id', work / 'name'
-                id_dir = by_id / ('github-pages-1' if kind == 'wrong-attempt-name' else name)
-                id_dir.mkdir(parents=True)
+                by_id.mkdir()
                 by_name.mkdir()
-                (id_dir / 'artifact.tar').write_bytes(
+                (by_id / 'artifact.tar').write_bytes(
                     b'other' if kind == 'wrong-id-bytes' else b'verified sealed tar')
                 if kind != 'missing':
                     (by_name / 'artifact.tar').write_bytes(
                         b'other' if kind == 'wrong-name-bytes' else b'verified sealed tar')
                 result = subprocess.run(
-                    ['bash', '-c', check], env=dict(env, EXPECTED_TAR=digest, EXPECTED_NAME=name,
+                    ['bash', '-c', check], env=dict(env, EXPECTED_TAR=digest,
                                                     ID_READBACK=str(by_id), NAME_READBACK=str(by_name)),
                     capture_output=True, text=True)
                 self.assertEqual(result.returncode == 0, kind == 'exact', result.stderr)

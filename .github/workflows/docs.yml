@@ -444,7 +444,6 @@ jobs:
         shell: bash
         env:
           EXPECTED_TAR: ${{ steps.pages-package.outputs.tar-sha256 }}
-          EXPECTED_NAME: github-pages-${{ github.run_attempt }}
           ID_READBACK: ${{ steps.pages-id-first.outcome == 'success' && steps.pages-id-first.outputs.download-path || steps.pages-id-retry.outputs.download-path }}
           NAME_READBACK: ${{ steps.pages-name-first.outcome == 'success' && steps.pages-name-first.outputs.download-path || steps.pages-name-retry.outputs.download-path }}
         run: |
@@ -452,7 +451,7 @@ jobs:
           [[ "$EXPECTED_TAR" =~ ^[0-9a-f]{64}$ ]]
           test -n "$ID_READBACK"
           test -n "$NAME_READBACK"
-          for path in "$ID_READBACK/$EXPECTED_NAME" "$NAME_READBACK"; do
+          for path in "$ID_READBACK" "$NAME_READBACK"; do
             test -f "$path/artifact.tar"
             digest=$(sha256sum "$path/artifact.tar")
             test "${digest%% *}" = "$EXPECTED_TAR"
