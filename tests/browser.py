@@ -16,7 +16,7 @@ from playwright.sync_api import sync_playwright, expect
 
 ROOT = Path(__file__).resolve().parents[1]
 ARTIFACTS = ROOT / 'artifacts'
-CONTENT = Path(os.environ.get('CONTENT_DIR') or ROOT / '.content').resolve()
+CONTENT = Path(os.environ.get('PREVIEW_CONTENT_DIR') or os.environ.get('CONTENT_DIR') or ROOT / '.content').resolve()
 COMMIT_ID = re.compile(r'\b(?=[0-9]*[a-f])[0-9a-f]{7,40}\b')
 # brand.css imports these faces. Offline CI (docker --network none) cannot fetch
 # them; they are not site files and not the GitHub releases lookup.
