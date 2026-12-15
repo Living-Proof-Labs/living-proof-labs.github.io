@@ -1,10 +1,10 @@
 {
-  "commit": "8efa6b760c0b661043616b2eefe389c1db795f10",
+  "commit": "24bcae5e02ae0f2bddcde84c7db82c28608c6fcf",
   "files": [
     {
       "path": "docs/GITHUB-APPS.md",
-      "sha256": "4fedae5e734d18e4f9cfe1e01964fa61b2e726702e5acc03ae34c4bf9c3bce63",
-      "size": 50790
+      "sha256": "9e42bcf33f6f99b3c0809f5477c32f2e78b414268ce9776f0a14ec12bbff0de2",
+      "size": 51902
     },
     {
       "path": "docs/architecture/verification-architecture.md",
