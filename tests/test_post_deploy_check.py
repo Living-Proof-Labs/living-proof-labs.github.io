@@ -86,8 +86,12 @@ class PostDeployCheckTests(unittest.TestCase):
     def test_the_job_also_verifies_workflow_dispatch_delivery_retries(self):
         spec = job()
         condition = ' '.join(spec['if'].split())
-        self.assertIn("github.event_name == 'workflow_dispatch'", condition)
-        self.assertIn("inputs.release_tag != ''", condition)
+        self.assertEqual(
+            condition,
+            "!cancelled() && github.ref == 'refs/heads/main' && "
+            "((github.event_name == 'push' && needs.release.outputs.published == 'true') || "
+            "(github.event_name == 'workflow_dispatch' && inputs.release_tag != ''))",
+        )
         deploy_if = ' '.join(yaml.safe_load(WORKFLOW.read_text())['jobs']['deploy']['if'].split())
         self.assertIn("github.event_name == 'workflow_dispatch' && inputs.release_tag != ''", deploy_if)
 
