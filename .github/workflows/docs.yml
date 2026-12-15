@@ -504,7 +504,7 @@ jobs:
             echo "commit=$(jq -er .commit content.lock.json)"
             echo "manifest=$(jq -er .manifest_sha256 content.lock.json)"
           } >> "$GITHUB_OUTPUT"
-      - uses: Living-Proof-Labs/.github/actions/post-release-check@v1.13.0
+      - uses: Living-Proof-Labs/.github/actions/post-release-check@v1.13.1
         with:
           mode: live
           checkout: 'false'
