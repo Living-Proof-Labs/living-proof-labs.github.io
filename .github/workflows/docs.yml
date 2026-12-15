@@ -29,7 +29,7 @@ jobs:
       (github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch')
     permissions:
       contents: read
-    uses: Living-Proof-Labs/release-action/.github/workflows/semantic-release-candidate.yml@7a9f7321f52cd1f70aed6844120c87fcd9f30d72 # v1.5.7
+    uses: Living-Proof-Labs/release-action/.github/workflows/semantic-release-candidate.yml@0ad08a9847feb7ea4edaf3608547d89c9fb31651 # v1.5.10
     with:
       replay-tag: ${{ inputs.release_tag || '' }}
   # Release-first (#135), collaboration-guidelines docs/releases.md L99-103:
@@ -287,7 +287,7 @@ jobs:
           cp tools/release_git "$dir/git"
           chmod 0755 "$dir/git"
           echo "$dir" >> "$GITHUB_PATH"
-      - uses: Living-Proof-Labs/release-action/.github/actions/semantic-release@7a9f7321f52cd1f70aed6844120c87fcd9f30d72 # v1.5.7
+      - uses: Living-Proof-Labs/release-action/.github/actions/semantic-release@0ad08a9847feb7ea4edaf3608547d89c9fb31651 # v1.5.10
         id: release
         with:
           token: ${{ github.token }}
@@ -481,8 +481,9 @@ jobs:
   post-deploy-check:
     needs: [build, release, deploy]
     if: >-
-      !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
-      needs.release.outputs.published == 'true'
+      !cancelled() && github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'push' && needs.release.outputs.published == 'true') ||
+       (github.event_name == 'workflow_dispatch' && inputs.release_tag != ''))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

@@ -83,6 +83,26 @@ class PostDeployCheckTests(unittest.TestCase):
         deploy = yaml.safe_load(WORKFLOW.read_text())['jobs']['deploy']
         self.assertTrue(re.match(r'actions/deploy-pages@', deploy['steps'][-1]['uses']))
 
+    def test_the_job_also_verifies_workflow_dispatch_delivery_retries(self):
+        spec = job()
+        condition = ' '.join(spec['if'].split())
+        self.assertIn("github.event_name == 'workflow_dispatch'", condition)
+        self.assertIn("inputs.release_tag != ''", condition)
+        deploy_if = ' '.join(yaml.safe_load(WORKFLOW.read_text())['jobs']['deploy']['if'].split())
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.release_tag != ''", deploy_if)
+
+    def test_release_action_pins_match_and_include_fetch_replay_fix(self):
+        matches = re.findall(
+            r'uses:\s+Living-Proof-Labs/release-action/[^\s@]+@([0-9a-f]{40})\s+#\s+v(\d+\.\d+\.\d+)',
+            WORKFLOW.read_text(),
+        )
+        self.assertEqual(len(matches), 2)
+        shas = {sha for sha, _ in matches}
+        versions = {tuple(int(part) for part in ver.split('.')) for _, ver in matches}
+        self.assertEqual(len(shas), 1)
+        self.assertEqual(len(versions), 1)
+        self.assertGreaterEqual(next(iter(versions)), (1, 5, 10))
+
 
 if __name__ == '__main__':
     unittest.main()
