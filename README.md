@@ -116,10 +116,18 @@ runner environment. `RELEASES_ENABLED=false`
 prevents a new release and therefore ordinary main deployment.
 
 Publisher releases are distinct from the pinned `.github` content in
-`content.lock.json`. To retry delivery, use the already-published exact
-current-main release tag as the workflow's `release_tag`; no tag is created.
-Rerun all jobs if a partial rerun retained an earlier attempt's version plan
-or artifact. No old attempt's artifact is reused.
+`content.lock.json`. If a Pages deployment fails after publication, re-running
+only `deploy` is refused by the sealed-artifact attempt check (#136, closed as
+not planned), and re-running all jobs on a `push` run skips `build` and
+`deploy` because the release tag already exists. To recover delivery without
+cutting a new release, run **Verify and publish documentation**
+(`.github/workflows/docs.yml`) via `workflow_dispatch` on `main` with
+`release_tag` set to the already-published exact current-main release tag
+(for example `gh workflow run docs.yml --ref main -f release_tag=vX.Y.Z`); no
+tag is created, and `post-deploy-check` verifies the live site. Use **Re-run
+all jobs** only when retrying a `pull_request` or `workflow_dispatch` run
+whose partial rerun retained an earlier attempt's version plan or artifact. No
+old attempt's artifact is reused.
 
 ## Repository manuals and PR previews
 
