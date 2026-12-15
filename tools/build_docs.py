@@ -103,6 +103,24 @@ def content_identity(lock):
     errors = lock_errors(lock)
     if errors:
         raise SystemExit('\n'.join(errors))
+    if os.environ.get('PREVIEW_CONTENT_DIR'):
+        preview_path = Path(os.environ['PREVIEW_CONTENT_DIR']).resolve()
+        if not (preview_path / 'docs/site.json').is_file():
+            raise SystemExit(f'No organization content at {preview_path}/docs/site.json')
+        commit = os.environ.get('PREVIEW_COMMIT', 'preview')
+        return preview_path, {
+            'mode': 'preview',
+            'repository': lock['repository'],
+            'commit': commit,
+            'locked_commit': None,
+            'tag': None,
+            'locked_tag': None,
+            'manifest_sha256': None,
+            'manifest': None,
+            'source_checks': None,
+            'pinned': False,
+            'dirty': False,
+        }
     path = content_dir()
     if lock.get('mode') == 'documentation-v1':
         from docs_source import projection_identity
