@@ -115,7 +115,7 @@ def content_identity(lock):
             'locked_commit': lock['commit'],
             'tag': None,
             'locked_tag': None,
-            'manifest_sha256': None,
+            'manifest_sha256': lock['manifest_sha256'],
             'manifest': None,
             'source_checks': None,
             'pinned': False,
