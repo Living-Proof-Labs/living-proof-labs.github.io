@@ -112,7 +112,7 @@ def content_identity(lock):
             'mode': 'preview',
             'repository': lock['repository'],
             'commit': commit,
-            'locked_commit': None,
+            'locked_commit': lock['commit'],
             'tag': None,
             'locked_tag': None,
             'manifest_sha256': None,
