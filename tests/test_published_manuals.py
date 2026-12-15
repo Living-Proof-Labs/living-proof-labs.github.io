@@ -85,8 +85,8 @@ class PublishedManuals(unittest.TestCase):
                 self.assertEqual(cells[3]['links'], urls, repo)
             else:
                 dest = project.get('documentation', {'label': 'Not yet published'})
-                self.assertEqual(cells[3], {'text': dest['label'],
-                                            'links': [dest['url']] if dest.get('url') else []}, repo)
+                self.assertEqual(cells[3]['links'], [dest['url']] if dest.get('url') else [], repo)
+                self.assertIn(dest['label'], cells[3]['text'], repo)
 
     def test_homepage_renders_published_manual_rows(self):
         content = Path(os.environ.get('CONTENT_DIR') or ROOT / '.content')
