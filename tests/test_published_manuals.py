@@ -38,7 +38,7 @@ def directory_rows(page, markup):
             ));
         }
         const items = [];
-        for (let el = start.nextElementSibling; el && !el.matches('h2'); el = el.nextElementSibling) {
+        for (let el = heading?.nextElementSibling; el && !el.matches('h1,h2'); el = el.nextElementSibling) {
             if (el.matches('ul')) {
                 for (const li of el.querySelectorAll('li')) {
                     const links = Array.from(li.querySelectorAll('a'), a => a.getAttribute('href'));
