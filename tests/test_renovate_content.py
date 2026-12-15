@@ -24,12 +24,17 @@ class RenovateContent(unittest.TestCase):
         self.assertEqual(self.manager['versioningTemplate'], 'semver')
         self.assertEqual(self.manager['managerFilePatterns'],
                          [r'/^content\.lock\.json$/'])
-        self.assertEqual(len(self.manager['matchStrings']), 2)
+        self.assertEqual(len(self.manager['matchStrings']), 3)
         # Python and RE2 share these patterns' syntax except named capture groups.
         self.patterns = [
             re.compile(pattern.replace('(?<', '(?P<'))
             for pattern in self.manager['matchStrings']
         ]
+        rules = [r for r in config.get('packageRules', [])
+                 if 'Living-Proof-Labs/.github' in r.get('matchPackageNames', [])]
+        self.assertEqual(len(rules), 1)
+        self.assertIs(rules[0].get('automerge'), False)
+        self.assertIs(rules[0].get('platformAutomerge'), False)
 
     def search(self, text):
         for pattern in self.patterns:
@@ -44,10 +49,14 @@ class RenovateContent(unittest.TestCase):
         return matches[0]
 
     def test_extracts_release_tag_and_full_digest(self):
-        self.assertEqual(self.extract(json.dumps(TYPED_TAGGED, indent=2)).groupdict(), {
-            'depName': TYPED_TAGGED['repository'], 'currentValue': TYPED_TAGGED['release_tag'],
-            'currentDigest': TYPED_TAGGED['commit'],
-        })
+        for text in (json.dumps(TYPED_TAGGED, indent=2),
+                     json.dumps(TYPED_TAGGED, indent=2, sort_keys=True)):
+            with self.subTest(text=text[:30]):
+                self.assertEqual(self.extract(text).groupdict(), {
+                    'depName': TYPED_TAGGED['repository'],
+                    'currentValue': TYPED_TAGGED['release_tag'],
+                    'currentDigest': TYPED_TAGGED['commit'],
+                })
         self.assertEqual(self.extract(json.dumps(TAGGED, indent=2)).groupdict(), {
             'depName': TAGGED['repository'], 'currentValue': TAGGED['tag'],
             'currentDigest': TAGGED['commit'],
@@ -68,9 +77,14 @@ class RenovateContent(unittest.TestCase):
         })
 
     def test_next_release_updates_both_fields_and_is_detected_again(self):
-        for sample, tag_field in [(TYPED_TAGGED, 'release_tag'), (TAGGED, 'tag')]:
-            with self.subTest(tag_field=tag_field):
-                text = json.dumps(sample, indent=2)
+        samples = [
+            (TYPED_TAGGED, 'release_tag', False),
+            (TYPED_TAGGED, 'release_tag', True),
+            (TAGGED, 'tag', False),
+        ]
+        for sample, tag_field, sort_keys in samples:
+            with self.subTest(tag_field=tag_field, sort_keys=sort_keys):
+                text = json.dumps(sample, indent=2, sort_keys=sort_keys)
                 match = self.extract(text)
                 # Renovate replaces the named currentValue/currentDigest captures.
                 updates = [('currentValue', 'v1.12.0'), ('currentDigest', 'a' * 40)]
@@ -79,7 +93,7 @@ class RenovateContent(unittest.TestCase):
                     text = text[:start] + value + text[end:]
                 lock = json.loads(text)
                 self.assertEqual(lock, {**sample, tag_field: 'v1.12.0', 'commit': 'a' * 40})
-                for formatted in (text, json.dumps(lock)):
+                for formatted in (text, json.dumps(lock, sort_keys=sort_keys)):
                     captures = self.extract(formatted).groupdict()
                     self.assertEqual(captures['currentValue'], 'v1.12.0')
                     self.assertEqual(captures['currentDigest'], 'a' * 40)
@@ -87,17 +101,20 @@ class RenovateContent(unittest.TestCase):
     def test_rejects_branch_short_digest_and_other_repository(self):
         cases = [
             (TYPED_TAGGED, 'release_tag', 'main'),
+            (TYPED_TAGGED, 'release_tag', 'v01.2.3'),
             (TYPED_TAGGED, 'commit', '53f55dd'),
             (TYPED_TAGGED, 'manifest_sha256', 'deadbeef'),
             (TYPED_TAGGED, 'mode', 'documentation-v2'),
             (TYPED_TAGGED, 'repository', 'Living-Proof-Labs/other'),
             (TAGGED, 'tag', 'main'),
+            (TAGGED, 'tag', 'v01.2.3'),
             (TAGGED, 'commit', '53f55dd'),
             (TAGGED, 'repository', 'Living-Proof-Labs/other'),
         ]
         for sample, field, value in cases:
-            with self.subTest(sample=sample.get('mode', 'legacy'), field=field):
+            with self.subTest(sample=sample.get('mode', 'legacy'), field=field, value=value):
                 self.assertIsNone(self.search(json.dumps({**sample, field: value})))
+                self.assertIsNone(self.search(json.dumps({**sample, field: value}, sort_keys=True)))
 
 
 if __name__ == '__main__':
