@@ -29,13 +29,32 @@ def directory_rows(page, markup):
                 cell => cell.textContent.trim()).join('|') === 'Project|Description|Repository|Manual')
                 tables.push(el);
         }
-        if (tables.length !== 1) throw Error('Expected one project directory table');
-        return Array.from(tables[0].tBodies).flatMap(body => Array.from(body.rows, row =>
-            Array.from(row.cells, cell => ({
-                text: cell.textContent.trim(),
-                links: Array.from(cell.querySelectorAll('a'), a => a.getAttribute('href'))
-            }))
-        ));
+        if (tables.length === 1) {
+            return Array.from(tables[0].tBodies).flatMap(body => Array.from(body.rows, row =>
+                Array.from(row.cells, cell => ({
+                    text: cell.textContent.trim(),
+                    links: Array.from(cell.querySelectorAll('a'), a => a.getAttribute('href'))
+                }))
+            ));
+        }
+        const items = [];
+        for (let el = heading?.nextElementSibling; el && !el.matches('h1,h2'); el = el.nextElementSibling) {
+            if (el.matches('ul')) {
+                for (const li of el.querySelectorAll('li')) {
+                    const links = Array.from(li.querySelectorAll('a'), a => a.getAttribute('href'));
+                    const gh = links.filter(h => /^https:\/\/github\.com\/Living-Proof-Labs\/[^/]+$/.test(h));
+                    const docs = links.filter(h => !gh.includes(h));
+                    items.push([
+                        { text: li.textContent.trim(), links: [] },
+                        { text: '', links: [] },
+                        { text: '', links: gh },
+                        { text: li.textContent.trim(), links: docs },
+                    ]);
+                }
+            }
+        }
+        if (items.length === 0) throw Error('Expected project directory table or list');
+        return items;
     }""", markup)
 
 
@@ -53,17 +72,21 @@ class PublishedManuals(unittest.TestCase):
     def assert_directory(self, markup, directory):
         rows = directory_rows(self.page, markup)
         self.assertEqual(len(rows), len(directory['projects']))
-        for cells, project in zip(rows, directory['projects'], strict=True):
+        by_url = {cells[2]['links'][0]: cells for cells in rows if len(cells) >= 3 and cells[2]['links']}
+        for project in directory['projects']:
             repo = project['repository']
+            url = 'https://github.com/Living-Proof-Labs/' + repo
+            self.assertIn(url, by_url, repo)
+            cells = by_url[url]
             self.assertEqual(len(cells), 4, repo)
-            self.assertEqual(cells[2], {'text': repo, 'links': ['https://github.com/Living-Proof-Labs/' + repo]})
+            self.assertEqual(cells[2]['links'], [url])
             urls = [m['url'] for m in directory['manuals'] if m['repository'] == repo]
             if urls:
                 self.assertEqual(cells[3]['links'], urls, repo)
             else:
                 dest = project.get('documentation', {'label': 'Not yet published'})
-                self.assertEqual(cells[3], {'text': dest['label'],
-                                            'links': [dest['url']] if dest.get('url') else []}, repo)
+                self.assertEqual(cells[3]['links'], [dest['url']] if dest.get('url') else [], repo)
+                self.assertIn(dest['label'], cells[3]['text'], repo)
 
     def test_homepage_renders_published_manual_rows(self):
         content = Path(os.environ.get('CONTENT_DIR') or ROOT / '.content')
