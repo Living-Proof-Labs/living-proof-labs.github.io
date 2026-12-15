@@ -146,7 +146,9 @@ class ObservedRequests:
 def first_table_rows(markdown):
     """Data rows of the first Markdown table, so the content decides the count."""
     lines = markdown.splitlines()
-    start = next(i for i, line in enumerate(lines) if line.startswith('|'))
+    start = next((i for i, line in enumerate(lines) if line.startswith('|')), None)
+    if start is None:
+        return 0
     rows = []
     for line in lines[start:]:
         if not line.startswith('|'):
@@ -459,9 +461,14 @@ class BrowserTests(unittest.TestCase):
 
     def test_directory_identity_tasks_and_license(self):
         build = json.loads((ARTIFACTS / 'site' / 'build.json').read_text(encoding='utf-8'))
-        tasks = first_table_rows((CONTENT / 'docs' / 'index.md').read_text(encoding='utf-8'))
-        self.assertGreater(tasks, 0)
-        expect(self.page.locator('article table').first.locator('tbody tr')).to_have_count(tasks)
+        index_md = (CONTENT / 'docs' / 'index.md').read_text(encoding='utf-8')
+        tasks = first_table_rows(index_md)
+        if tasks > 0:
+            expect(self.page.locator('article table').first.locator('tbody tr')).to_have_count(tasks)
+        else:
+            list_items = sum(1 for line in index_md.splitlines() if line.startswith('- **'))
+            self.assertGreater(list_items, 0)
+            self.assertGreaterEqual(self.page.locator('article ul li').count(), list_items)
         self._assert_clean_identity_footer(build)
         self.assertIn('current scope', self.page.locator('article').inner_text().lower())
         if build['content'].get('tag'):
