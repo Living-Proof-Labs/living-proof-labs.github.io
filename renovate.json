@@ -14,6 +14,19 @@
   "lockFileMaintenance": {
     "enabled": false
   },
+  "packageRules": [
+    {
+      "description": "Content lock updates require refreshing manifest_sha256 and reviewing the projected pages before merge.",
+      "matchManagers": [
+        "custom.regex"
+      ],
+      "matchPackageNames": [
+        "Living-Proof-Labs/.github"
+      ],
+      "automerge": false,
+      "platformAutomerge": false
+    }
+  ],
   "customManagers": [
     {
       "customType": "regex",
@@ -22,7 +35,9 @@
         "/^content\\.lock\\.json$/"
       ],
       "matchStrings": [
-        "\"repository\"\\s*:\\s*\"(?<depName>Living-Proof-Labs/\\.github)\"\\s*,\\s*\"tag\"\\s*:\\s*\"(?<currentValue>v[0-9]+\\.[0-9]+\\.[0-9]+)\"\\s*,\\s*\"commit\"\\s*:\\s*\"(?<currentDigest>[0-9a-f]{40})\""
+        "\"mode\"\\s*:\\s*\"documentation-v1\"\\s*,\\s*\"repository\"\\s*:\\s*\"(?<depName>Living-Proof-Labs/\\.github)\"\\s*,\\s*\"commit\"\\s*:\\s*\"(?<currentDigest>[0-9a-f]{40})\"\\s*,\\s*\"manifest_sha256\"\\s*:\\s*\"[0-9a-f]{64}\"\\s*,\\s*\"release_tag\"\\s*:\\s*\"(?<currentValue>v(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*))\"",
+        "\"commit\"\\s*:\\s*\"(?<currentDigest>[0-9a-f]{40})\"\\s*,\\s*\"manifest_sha256\"\\s*:\\s*\"[0-9a-f]{64}\"\\s*,\\s*\"mode\"\\s*:\\s*\"documentation-v1\"\\s*,\\s*\"release_tag\"\\s*:\\s*\"(?<currentValue>v(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*))\"\\s*,\\s*\"repository\"\\s*:\\s*\"(?<depName>Living-Proof-Labs/\\.github)\"",
+        "\"repository\"\\s*:\\s*\"(?<depName>Living-Proof-Labs/\\.github)\"\\s*,\\s*\"tag\"\\s*:\\s*\"(?<currentValue>v(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*))\"\\s*,\\s*\"commit\"\\s*:\\s*\"(?<currentDigest>[0-9a-f]{40})\""
       ],
       "datasourceTemplate": "github-tags",
       "versioningTemplate": "semver"
