@@ -172,6 +172,7 @@ runs:
         readback="${FIRST_PATH:-${RETRY_PATH:-${RETRY2_PATH:-}}}"
         test -n "$readback"
         test -f "$readback/artifact.tar"
+        test -s "$readback/artifact.tar"
         rm -rf \
           "${RUNNER_TEMP}/pr-previews-readback-first" \
           "${RUNNER_TEMP}/pr-previews-readback-retry" \

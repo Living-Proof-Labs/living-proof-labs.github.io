@@ -18,6 +18,7 @@ import argparse
 import html
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -347,13 +348,17 @@ def restore_release(
     monotonic_fn: Callable[[], float] = time.monotonic,
 ) -> None:
     """Restore the exact main bundle built by the trusted release workflow."""
+    if not repo.strip() or not workflow.strip() or not branch.strip():
+        raise ValueError("Repository, workflow, and branch must be non-empty")
     match = RELEASE_TAG.fullmatch(tag)
     if not match or not SHA.fullmatch(commit):
         raise ValueError("Invalid identity for the release manual")
-    if wait_seconds < 0:
-        raise ValueError("wait_seconds must be non-negative")
-    if poll_interval <= 0:
-        raise ValueError("poll_interval must be positive")
+    if not math.isfinite(wait_seconds) or wait_seconds < 0:
+        raise ValueError("wait_seconds must be finite and non-negative")
+    if not math.isfinite(poll_interval) or poll_interval <= 0:
+        raise ValueError("poll_interval must be finite and positive")
+    if not math.isfinite(empty_runs_grace) or empty_runs_grace < 0:
+        raise ValueError("empty_runs_grace must be finite and non-negative")
     if target.exists():
         raise ValueError(f"Release destination already exists: {target}")
 
@@ -416,7 +421,8 @@ def restore_release(
                     check_main_dir(target)
                     build = json.loads((target / "build.json").read_text(encoding="utf-8"))
                     if (
-                        build.get("edition") != "release"
+                        not isinstance(build, dict)
+                        or build.get("edition") != "release"
                         or build.get("version") != match.group(1)
                         or build.get("source_commit") != commit
                     ):
@@ -430,17 +436,15 @@ def restore_release(
         now = monotonic_fn()
         remaining = deadline - now
         any_active = any(not _is_run_completed(run) for run in matching_runs)
-        should_wait = remaining > 0 and (
-            any_active
-            or (
-                not matching_runs
-                and not saw_expired
-                and (now - start) < min(wait_seconds, empty_runs_grace)
-            )
-        )
-        if not should_wait:
+        if any_active:
+            budget = remaining
+        elif not matching_runs and not saw_expired:
+            budget = min(remaining, (start + empty_runs_grace) - now)
+        else:
+            budget = 0.0
+        if budget <= 0:
             break
-        delay = min(poll_interval, remaining)
+        delay = min(poll_interval, budget)
         print(
             f"Waiting {delay:.1f}s for release Pages bundle {tag} from {workflow}...",
             file=sys.stderr,

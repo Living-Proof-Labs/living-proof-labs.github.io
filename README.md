@@ -182,10 +182,14 @@ When `release-workflow` is set, `.github/actions/publish-pr-previews` waits up t
 `release-bundle-wait-seconds` (default `120`) for an active release workflow run
 on the release commit to upload its Pages bundle, and settles same-run readback
 by `artifact-name` (default `github-pages`) before returning. Callers can set
-`allow-missing-release-bundle: 'true'` and gate deployment on
-`steps.<id>.outputs.published == 'true'` (already enabled in
-`.github/workflows/publish-pr-previews.yml`) so missing or expired release bundles
-leave GitHub Pages unchanged cleanly instead of failing.
+`allow-missing-release-bundle: 'true'` so missing or expired release bundles
+leave GitHub Pages unchanged cleanly instead of failing. When enabled, `output-dir`
+is not populated if `steps.<id>.outputs.published != 'true'`, so callers must gate
+every downstream step (post-assembly scripts, custom `actions/upload-pages-artifact`
+calls, and `actions/deploy-pages`) on `steps.<id>.outputs.published == 'true'`, and
+avoid uploading a differently named Pages artifact separately (pass `artifact-name`
+or deploy `github-pages`) so readback settling covers the deployed artifact.
+`.github/workflows/publish-pr-previews.yml` already enables this behavior.
 
 ### Static asset passthrough
 
