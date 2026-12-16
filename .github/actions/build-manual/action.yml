@@ -36,6 +36,10 @@ inputs:
     description: Task CLI version to provision via setup-task.
     required: false
     default: '3.54.0'
+  static-dirs:
+    description: Space-separated static directories to copy into artifacts/manual/html/ when present.
+    required: false
+    default: 'docs/reports docs/static'
 outputs:
   brand-css:
     description: Path to the staged shared brand.css stylesheet.
@@ -107,6 +111,18 @@ runs:
         MANUAL_VERSION: ${{ inputs.version }}
         SOURCE_COMMIT: ${{ inputs.source-commit }}
       run: task manual:build
+    - name: Copy static documentation directories
+      shell: bash
+      env:
+        STATIC_DIRS: ${{ inputs.static-dirs }}
+      run: |
+        set -euo pipefail
+        for dir in ${STATIC_DIRS}; do
+          if [[ -d "${dir}" ]]; then
+            mkdir -p "artifacts/manual/html/${dir}"
+            cp -a "${dir}/." "artifacts/manual/html/${dir}/"
+          fi
+        done
     - name: Verify repository manual
       shell: bash
       run: task manual:verify
