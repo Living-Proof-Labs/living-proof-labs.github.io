@@ -33,14 +33,42 @@ inputs:
     description: Published release commit for artifact restoration.
     required: false
     default: ''
+  allow-missing-release-bundle:
+    description: >-
+      When 'true' and release-workflow is set, exit 0 with published='false'
+      instead of failing if the release bundle is missing or expired.
+    required: false
+    default: 'false'
+  release-bundle-wait-seconds:
+    description: >-
+      Maximum seconds to wait for an active release-workflow run to upload the
+      release Pages bundle.
+    required: false
+    default: '120'
+  artifact-name:
+    description: Name of the uploaded GitHub Pages artifact.
+    required: false
+    default: github-pages
+  include-hidden-files:
+    description: Include hidden files such as .nojekyll in the uploaded Pages artifact.
+    required: false
+    default: 'true'
   token:
     description: GitHub token with actions:read and contents:read.
     required: false
     default: ${{ github.token }}
+outputs:
+  published:
+    description: "'true' when the combined Pages site was assembled and uploaded."
+    value: ${{ steps.assemble.outputs.published }}
+  artifact-id:
+    description: Uploaded Pages artifact ID when published is 'true'.
+    value: ${{ steps.upload.outputs.artifact_id }}
 runs:
   using: composite
   steps:
     - name: Assemble the release manual and open PR previews
+      id: assemble
       shell: bash
       env:
         GITHUB_TOKEN: ${{ inputs.token }}
@@ -53,19 +81,99 @@ runs:
         RELEASE_WORKFLOW: ${{ inputs.release-workflow }}
         RELEASE_TAG: ${{ inputs.release-tag }}
         RELEASE_COMMIT: ${{ inputs.release-commit }}
+        ALLOW_MISSING_RELEASE_BUNDLE: ${{ inputs.allow-missing-release-bundle }}
+        RELEASE_BUNDLE_WAIT_SECONDS: ${{ inputs.release-bundle-wait-seconds }}
       run: |
         set -euo pipefail
         if [[ -n "$RELEASE_WORKFLOW" ]]; then
-          python3 "${ACTION_PATH}/publish_pr_previews.py" restore-release \
-            --repo "$TARGET_REPO" --workflow "$RELEASE_WORKFLOW" --branch "$DEFAULT_BRANCH" \
-            --tag "$RELEASE_TAG" --commit "$RELEASE_COMMIT" --target "$MAIN_DIR"
+          restore_args=(
+            --repo "$TARGET_REPO"
+            --workflow "$RELEASE_WORKFLOW"
+            --branch "$DEFAULT_BRANCH"
+            --tag "$RELEASE_TAG"
+            --commit "$RELEASE_COMMIT"
+            --target "$MAIN_DIR"
+            --wait-seconds "$RELEASE_BUNDLE_WAIT_SECONDS"
+          )
+          if [[ "$ALLOW_MISSING_RELEASE_BUNDLE" == "true" ]]; then
+            restore_args+=(--allow-missing)
+          fi
+          tmp_out="$(mktemp)"
+          trap 'rm -f "$tmp_out"' EXIT
+          GITHUB_OUTPUT="$tmp_out" python3 "${ACTION_PATH}/publish_pr_previews.py" restore-release "${restore_args[@]}"
+          restored="$(grep -E '^restored=' "$tmp_out" | tail -n 1 | cut -d= -f2- || true)"
+          if [[ "$restored" != "true" ]]; then
+            echo "published=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
         fi
         python3 "${ACTION_PATH}/publish_pr_previews.py" assemble \
           --repo "${TARGET_REPO}" \
           --workflow "${PREVIEW_WORKFLOW}" \
           --main-dir "${MAIN_DIR}" \
           --output-dir "${OUTPUT_DIR}"
+        echo "published=true" >> "$GITHUB_OUTPUT"
     - name: Upload combined Pages artifact
+      id: upload
+      if: steps.assemble.outputs.published == 'true'
       uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
       with:
+        name: ${{ inputs.artifact-name }}
         path: ${{ inputs.output-dir }}
+        include-hidden-files: ${{ inputs.include-hidden-files }}
+    - name: Require a valid Pages artifact ID
+      if: steps.assemble.outputs.published == 'true'
+      shell: bash
+      env:
+        UPLOADED_ID: ${{ steps.upload.outputs.artifact_id }}
+      run: |
+        [[ "$UPLOADED_ID" =~ ^[1-9][0-9]*$ ]]
+    # Settle same-run artifact name lookup before actions/deploy-pages queries ListArtifacts by name.
+    - name: Read uploaded Pages artifact by name
+      id: pages-name-first
+      if: steps.assemble.outputs.published == 'true'
+      continue-on-error: true
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: ${{ runner.temp }}/pr-previews-readback-first
+    - name: Allow the Pages artifact name lookup to settle
+      if: steps.assemble.outputs.published == 'true' && steps.pages-name-first.outcome == 'failure'
+      shell: bash
+      run: sleep 4
+    - name: Retry Pages artifact read by name once
+      id: pages-name-retry
+      if: steps.assemble.outputs.published == 'true' && steps.pages-name-first.outcome == 'failure'
+      continue-on-error: true
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: ${{ runner.temp }}/pr-previews-readback-retry
+    - name: Allow a second Pages artifact name lookup settle
+      if: steps.assemble.outputs.published == 'true' && steps.pages-name-first.outcome == 'failure' && steps.pages-name-retry.outcome == 'failure'
+      shell: bash
+      run: sleep 8
+    - name: Retry Pages artifact read by name a second time
+      id: pages-name-retry-2
+      if: steps.assemble.outputs.published == 'true' && steps.pages-name-first.outcome == 'failure' && steps.pages-name-retry.outcome == 'failure'
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: ${{ runner.temp }}/pr-previews-readback-retry-2
+    - name: Verify Pages artifact name readback and clean temporary directory
+      if: steps.assemble.outputs.published == 'true'
+      shell: bash
+      env:
+        FIRST_PATH: ${{ steps.pages-name-first.outcome == 'success' && steps.pages-name-first.outputs.download-path || '' }}
+        RETRY_PATH: ${{ steps.pages-name-retry.outcome == 'success' && steps.pages-name-retry.outputs.download-path || '' }}
+        RETRY2_PATH: ${{ steps.pages-name-retry-2.outcome == 'success' && steps.pages-name-retry-2.outputs.download-path || '' }}
+      run: |
+        set -euo pipefail
+        readback="${FIRST_PATH:-${RETRY_PATH:-${RETRY2_PATH:-}}}"
+        test -n "$readback"
+        test -f "$readback/artifact.tar"
+        test -s "$readback/artifact.tar"
+        rm -rf \
+          "${RUNNER_TEMP}/pr-previews-readback-first" \
+          "${RUNNER_TEMP}/pr-previews-readback-retry" \
+          "${RUNNER_TEMP}/pr-previews-readback-retry-2"

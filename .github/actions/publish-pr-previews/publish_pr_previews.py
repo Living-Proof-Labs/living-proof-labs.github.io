@@ -9,6 +9,7 @@ main, and a preview can never write outside its own `pr/<number>/` directory.
 Subcommands:
   assemble         copy --main-dir and add previews into --output-dir
   resolve-release  print the latest published release (tag, version, commit)
+  restore-release  restore the exact release Pages bundle for a tag and commit
 """
 
 from __future__ import annotations
@@ -17,11 +18,13 @@ import argparse
 import html
 import io
 import json
+import math
 import os
 import re
 import shutil
 import sys
 import tarfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -43,6 +46,10 @@ GetBytes = Callable[[str], bytes]
 
 class NoReleaseError(RuntimeError):
     """The repository has no published (non-draft, non-prerelease) release."""
+
+
+class MissingReleaseBundleError(ValueError):
+    """The published release Pages bundle is missing or expired."""
 
 
 class _NoAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -320,6 +327,10 @@ def _write_outputs(values: dict[str, str]) -> None:
     print(lines, end="")
 
 
+def _is_run_completed(run: dict[str, Any]) -> bool:
+    return run.get("status") == "completed" or run.get("conclusion") is not None
+
+
 def restore_release(
     *,
     repo: str,
@@ -330,50 +341,119 @@ def restore_release(
     target: Path,
     get_json: GetJson,
     get_bytes: GetBytes,
+    wait_seconds: float = 0.0,
+    poll_interval: float = 10.0,
+    empty_runs_grace: float = 15.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
 ) -> None:
     """Restore the exact main bundle built by the trusted release workflow."""
+    if not repo.strip() or not workflow.strip() or not branch.strip():
+        raise ValueError("Repository, workflow, and branch must be non-empty")
     match = RELEASE_TAG.fullmatch(tag)
     if not match or not SHA.fullmatch(commit):
         raise ValueError("Invalid identity for the release manual")
+    if not math.isfinite(wait_seconds) or wait_seconds < 0:
+        raise ValueError("wait_seconds must be finite and non-negative")
+    if not math.isfinite(poll_interval) or poll_interval <= 0:
+        raise ValueError("poll_interval must be finite and positive")
+    if not math.isfinite(empty_runs_grace) or empty_runs_grace < 0:
+        raise ValueError("empty_runs_grace must be finite and non-negative")
+    if target.exists():
+        raise ValueError(f"Release destination already exists: {target}")
+
     base = f"{API}/repos/{repo}/actions"
     encoded_workflow = urllib.parse.quote(workflow, safe="")
-    filters = urllib.parse.urlencode(
-        {"branch": branch, "head_sha": commit, "event": "push", "status": "success"}
-    )
-    runs = paginate(get_json, f"{base}/workflows/{encoded_workflow}/runs?{filters}", "workflow_runs")
-    for run in runs:
-        if (
-            run.get("head_sha") != commit
-            or run.get("head_branch") != branch
-            or run.get("event") != "push"
-            or run.get("conclusion") != "success"
-            or (run.get("head_repository") or {}).get("full_name") != repo
-        ):
-            continue
-        run_id, attempt = run["id"], run["run_attempt"]
-        name = f"github-pages-{tag}-{commit}-{run_id}-{attempt}"
-        artifacts = paginate(get_json, f"{base}/runs/{run_id}/artifacts", "artifacts")
-        for artifact in artifacts:
-            if artifact.get("name") != name or artifact.get("expired") is not False:
-                continue
-            if target.exists():
-                raise ValueError(f"Release destination already exists: {target}")
-            # Never reuse the release job's final combined 'github-pages' artifact:
-            # it already contains previews, which must be rebuilt from current PR heads.
-            zip_bytes = get_bytes(f"{base}/artifacts/{int(artifact['id'])}/zip")
-            with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
-                safe_extract_tar_bytes(zf.read("artifact.tar"), target)
-            check_main_dir(target)
-            build = json.loads((target / "build.json").read_text(encoding="utf-8"))
+    # Do not filter status=success: when the release deploy job is queued behind
+    # this preview job on repository-manual-pages, the release workflow stays
+    # in_progress even after build-manual has uploaded its verified artifact.
+    filters = urllib.parse.urlencode({"branch": branch, "head_sha": commit, "event": "push"})
+    start = monotonic_fn()
+    deadline = start + wait_seconds
+
+    while True:
+        runs = paginate(get_json, f"{base}/workflows/{encoded_workflow}/runs?{filters}", "workflow_runs")
+        matching_runs = [
+            run
+            for run in runs
             if (
-                build.get("edition") != "release"
-                or build.get("version") != match.group(1)
-                or build.get("source_commit") != commit
-            ):
-                raise ValueError("Release bundle identity does not match its tag and commit")
-            print(f"Restored exact release Pages artifact {artifact['id']} for {tag}")
-            return
-    raise ValueError(f"Release bundle for {tag} is missing or expired; leave Pages unchanged")
+                run.get("head_sha") == commit
+                and run.get("head_branch") == branch
+                and run.get("event") == "push"
+                and (run.get("head_repository") or {}).get("full_name") == repo
+            )
+        ]
+        eligible_runs = [
+            run
+            for run in matching_runs
+            if not _is_run_completed(run) or run.get("conclusion") == "success"
+        ]
+        eligible_runs.sort(
+            key=lambda r: (int(r["id"]), int(r.get("run_attempt") or 1)),
+            reverse=True,
+        )
+
+        saw_expired = False
+        for run in eligible_runs:
+            run_id = int(run["id"])
+            attempt = int(run.get("run_attempt") or 1)
+            name = f"github-pages-{tag}-{commit}-{run_id}-{attempt}"
+            encoded_name = urllib.parse.quote(name, safe="")
+            artifacts = paginate(
+                get_json, f"{base}/runs/{run_id}/artifacts?name={encoded_name}", "artifacts"
+            )
+            for artifact in artifacts:
+                if artifact.get("name") != name:
+                    continue
+                if artifact.get("expired") is True:
+                    saw_expired = True
+                    continue
+                if artifact.get("expired") is not False:
+                    continue
+                if target.exists():
+                    raise ValueError(f"Release destination already exists: {target}")
+                # Never reuse the release job's final combined 'github-pages' artifact:
+                # it already contains previews, which must be rebuilt from current PR heads.
+                zip_bytes = get_bytes(f"{base}/artifacts/{int(artifact['id'])}/zip")
+                try:
+                    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+                        safe_extract_tar_bytes(zf.read("artifact.tar"), target)
+                    check_main_dir(target)
+                    build = json.loads((target / "build.json").read_text(encoding="utf-8"))
+                    if (
+                        not isinstance(build, dict)
+                        or build.get("edition") != "release"
+                        or build.get("version") != match.group(1)
+                        or build.get("source_commit") != commit
+                    ):
+                        raise ValueError("Release bundle identity does not match its tag and commit")
+                except Exception:
+                    shutil.rmtree(target, ignore_errors=True)
+                    raise
+                print(f"Restored exact release Pages artifact {artifact['id']} for {tag}")
+                return
+
+        now = monotonic_fn()
+        remaining = deadline - now
+        any_active = any(not _is_run_completed(run) for run in matching_runs)
+        if any_active:
+            budget = remaining
+        elif not matching_runs and not saw_expired:
+            budget = min(remaining, (start + empty_runs_grace) - now)
+        else:
+            budget = 0.0
+        if budget <= 0:
+            break
+        delay = min(poll_interval, budget)
+        print(
+            f"Waiting {delay:.1f}s for release Pages bundle {tag} from {workflow}...",
+            file=sys.stderr,
+        )
+        sleep_fn(delay)
+
+    raise MissingReleaseBundleError(
+        f"Release bundle for {tag} is missing or expired; leave Pages unchanged"
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -393,6 +473,23 @@ def main(argv: list[str] | None = None) -> int:
     for name in ("repo", "workflow", "branch", "tag", "commit"):
         restore.add_argument(f"--{name}", required=True)
     restore.add_argument("--target", required=True, type=Path)
+    restore.add_argument(
+        "--wait-seconds",
+        type=float,
+        default=0.0,
+        help="Maximum seconds to wait for an active release workflow bundle",
+    )
+    restore.add_argument(
+        "--poll-interval",
+        type=float,
+        default=10.0,
+        help="Seconds between polls while waiting for an active release workflow",
+    )
+    restore.add_argument(
+        "--allow-missing",
+        action="store_true",
+        help="Exit 0 with restored=false when the release bundle is missing or expired",
+    )
 
     args = parser.parse_args(argv)
     token = os.environ.get("GITHUB_TOKEN", "")
@@ -410,10 +507,26 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "restore-release":
-        restore_release(
-            repo=args.repo, workflow=args.workflow, branch=args.branch, tag=args.tag,
-            commit=args.commit, target=args.target, get_json=get_json, get_bytes=get_bytes,
-        )
+        try:
+            restore_release(
+                repo=args.repo,
+                workflow=args.workflow,
+                branch=args.branch,
+                tag=args.tag,
+                commit=args.commit,
+                target=args.target,
+                get_json=get_json,
+                get_bytes=get_bytes,
+                wait_seconds=args.wait_seconds,
+                poll_interval=args.poll_interval,
+            )
+        except MissingReleaseBundleError as exc:
+            if not args.allow_missing:
+                raise
+            print(f"::notice::{exc}")
+            _write_outputs({"restored": "false"})
+            return 0
+        _write_outputs({"restored": "true"})
         return 0
 
     assemble_site(args.repo, args.workflow, args.main_dir, args.output_dir, get_json, get_bytes)

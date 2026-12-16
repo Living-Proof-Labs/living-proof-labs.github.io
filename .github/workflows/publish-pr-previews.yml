@@ -16,6 +16,11 @@ on:
         required: false
         type: string
         default: ''
+      release-bundle-wait-seconds:
+        description: Maximum seconds to wait for an active release workflow to upload its Pages bundle.
+        required: false
+        type: string
+        default: '120'
       python-version:
         description: Python version to provision via setup-uv.
         required: false
@@ -79,6 +84,7 @@ jobs:
           python-version: ${{ inputs.python-version }}
           task-version: ${{ inputs.task-version }}
       - name: Assemble the release manual with open PR previews
+        id: assemble
         if: steps.release.outputs.has-release == 'true'
         uses: $/.github/actions/publish-pr-previews
         with:
@@ -86,7 +92,9 @@ jobs:
           release-workflow: ${{ inputs.release-workflow }}
           release-tag: ${{ steps.release.outputs.tag }}
           release-commit: ${{ steps.release.outputs.commit }}
+          allow-missing-release-bundle: 'true'
+          release-bundle-wait-seconds: ${{ inputs.release-bundle-wait-seconds }}
       - name: Deploy to GitHub Pages
         id: deployment
-        if: steps.release.outputs.has-release == 'true'
+        if: steps.release.outputs.has-release == 'true' && steps.assemble.outputs.published == 'true'
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
