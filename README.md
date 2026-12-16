@@ -184,20 +184,22 @@ Repositories with pre-built or generated static files (such as assembled fixture
 reports, HTML viewers, or images) can pass them through into `artifacts/manual/html/`
 without a custom copy step in `Taskfile.yml` or raw HTML links:
 
-- **Default directory:** When `docs/static/` exists, `.github/actions/build-manual`
-  copies it to `artifacts/manual/html/docs/static/` after `task manual:build` and
-  before `task manual:verify`.
-- **Action inputs:** Pass `static-dir` (and optional `static-destination` relative to
-  `artifacts/manual/html/`, defaulting to `static-dir` when relative inside the
-  repository) to copy a generated directory such as `${{ runner.temp }}/reports` into
-  the built site before verification and packaging. Place static assets under a
-  `docs/` subdirectory (such as `docs/static/` or `docs/reports/`) so relative links
-  from `docs/*.md` match the built `docs/*.html` layout; assets at the site root are
-  linked from `docs/*.md` using `../`. Symlinks, hard links, special files, path
-  traversal, overlapping or case-colliding directories, overwriting existing manual
-  files with differing bytes, and reserved destinations (`pr/`, `docs`, `assets/`,
-  top-level manual pages, `build.json`, `search.json`, `sitemap.xml*`, `.nojekyll`)
-  are refused.
+- **Default directories (`static-dirs`):** `.github/actions/build-manual` defaults
+  `static-dirs` to `'docs/reports docs/static'` and copies any matching
+  repository-relative directories present after `task manual:build` (while reserving
+  those prefixes in `MANUAL_STATIC_DIRS` even if `task manual:build` generates them
+  during the build). `docs/static/` is always passed through automatically when present.
+- **Custom or external directory (`static-dir`):** Pass `static-dir` (and optional
+  `static-destination` relative to `artifacts/manual/html/`, defaulting to `static-dir`
+  when relative inside the repository) to copy an arbitrary directory such as
+  `${{ runner.temp }}/reports` into the built site before verification and packaging.
+  Place static assets under a `docs/` subdirectory (such as `docs/static/` or
+  `docs/reports/`) so relative links from `docs/*.md` match the built `docs/*.html`
+  layout; assets at the site root are linked from `docs/*.md` using `../`. Symlinks,
+  hard links, special files, path traversal, overlapping or case-colliding directories,
+  overwriting existing manual files with differing bytes, and reserved destinations
+  (`pr/`, `docs`, `assets/`, top-level manual pages, `build.json`, `search.json`,
+  `sitemap.xml*`, `.nojekyll`) are refused.
 - **Shared builder template:** [the repository-manual builder](templates/repository-manual/build.py)
   also reads `docs/static/`, optional `"static_dirs"` entries in
   `tools/manual/manual.json`, and `MANUAL_STATIC_DIRS` so relative Markdown links to

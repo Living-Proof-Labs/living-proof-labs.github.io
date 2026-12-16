@@ -281,7 +281,9 @@ def discover_static_dirs() -> tuple[list[tuple[Path, str]], list[str]]:
         if not isinstance(parsed, list) or not all(isinstance(x, str) for x in parsed):
             raise ValueError("MANUAL_STATIC_DIRS must be a JSON array of relative paths")
         for item in parsed:
-            add_prefix(_normalize_static_rel(item))
+            rel = _normalize_static_rel(item)
+            add_prefix(rel)
+            maybe_add_copy(rel)
 
     return copy_specs, prefixes
 

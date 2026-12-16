@@ -139,6 +139,7 @@ def resolve_passthrough(
     static_dir: str = "",
     static_destination: str = "",
     manual_json: Path | None = None,
+    static_dirs: str = "",
 ) -> tuple[list[tuple[Path, str]], list[str]]:
     """Resolve static passthrough (source_dir, dest_rel) pairs and destination prefixes."""
     ws_lex = Path(os.path.abspath(workspace))
@@ -169,6 +170,16 @@ def resolve_passthrough(
 
     config_path = manual_json if manual_json is not None else workspace / "tools/manual/manual.json"
     for rel in load_manual_static_dirs(config_path):
+        add_prefix(rel)
+        candidate = workspace / rel
+        if candidate.is_symlink() or candidate.exists():
+            validate_source_tree(candidate, workspace=workspace)
+            add_copy(candidate, rel)
+
+    if any((ord(ch) < 32 and ch not in " \t\n") or ord(ch) == 127 for ch in static_dirs):
+        raise ValueError(f"Invalid static-dirs: {static_dirs!r}")
+    for raw_item in static_dirs.split():
+        rel = normalize_destination(raw_item)
         add_prefix(rel)
         candidate = workspace / rel
         if candidate.is_symlink() or candidate.exists():
@@ -282,12 +293,14 @@ def main(argv: list[str] | None = None) -> int:
 
     env_cmd = sub.add_parser("env", help="Emit JSON list of static destination prefixes")
     env_cmd.add_argument("--workspace", type=Path, default=Path("."))
+    env_cmd.add_argument("--static-dirs", default="")
     env_cmd.add_argument("--static-dir", default="")
     env_cmd.add_argument("--static-destination", default="")
 
     copy_cmd = sub.add_parser("copy", help="Copy static directories into artifacts/manual/html")
     copy_cmd.add_argument("--workspace", type=Path, default=Path("."))
     copy_cmd.add_argument("--html-dir", type=Path, default=Path("artifacts/manual/html"))
+    copy_cmd.add_argument("--static-dirs", default="")
     copy_cmd.add_argument("--static-dir", default="")
     copy_cmd.add_argument("--static-destination", default="")
 
@@ -296,6 +309,7 @@ def main(argv: list[str] | None = None) -> int:
         args.workspace,
         static_dir=args.static_dir,
         static_destination=args.static_destination,
+        static_dirs=args.static_dirs,
     )
     if args.command == "env":
         print(json.dumps(prefixes))

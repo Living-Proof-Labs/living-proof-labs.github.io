@@ -53,10 +53,12 @@ class BuildManualActionTests(unittest.TestCase):
             'release-tag',
             'source-commit',
             'brand-destination',
+            'static-dirs',
             'static-dir',
             'static-destination',
         ):
             self.assertIn(required_input, action['inputs'])
+        self.assertEqual(action['inputs']['static-dirs']['default'], 'docs/reports docs/static')
         for required_output in ('brand-css', 'artifact-name', 'artifact-id', 'tar-sha256'):
             self.assertIn(required_output, action['outputs'])
         self.assertTrue((action_path.parent / '../../../brand/docs/brand.css').resolve().is_file())
@@ -75,8 +77,13 @@ class BuildManualActionTests(unittest.TestCase):
             '${{ steps.static-env.outputs.static_dirs }}',
         )
         env_step = next(s for s in steps if s.get('name') == 'Resolve static asset passthrough')
+        self.assertEqual(env_step['env'].get('INPUT_STATIC_DIRS'), '${{ inputs.static-dirs }}')
+        self.assertIn('--static-dirs="${INPUT_STATIC_DIRS}"', env_step['run'])
         self.assertIn('--static-dir="${INPUT_STATIC_DIR}"', env_step['run'])
         self.assertIn('--static-destination="${INPUT_STATIC_DESTINATION}"', env_step['run'])
+        copy_step = next(s for s in steps if s.get('name') == 'Copy static assets into built manual')
+        self.assertEqual(copy_step['env'].get('INPUT_STATIC_DIRS'), '${{ inputs.static-dirs }}')
+        self.assertIn('--static-dirs="${INPUT_STATIC_DIRS}"', copy_step['run'])
 
     def test_passthrough_and_template_constants_stay_in_parity(self):
         mod = _load_passthrough()
@@ -194,6 +201,35 @@ class BuildManualActionTests(unittest.TestCase):
             )
             self.assertEqual((html / 'docs/dash/ok.txt').read_text(), 'dash')
 
+            # static-dirs reserves prefixes before manual:build generates docs/reports and copies when present.
+            ws2 = root / 'repo2'
+            html2 = ws2 / 'artifacts/manual/html'
+            html2.mkdir(parents=True)
+            env_out = subprocess.check_output(
+                [
+                    sys.executable,
+                    str(PASSTHROUGH_PATH),
+                    'env',
+                    f'--workspace={ws2}',
+                    '--static-dirs=docs/reports docs/static',
+                ],
+                text=True,
+            ).strip()
+            self.assertEqual(json.loads(env_out), ['docs/reports', 'docs/static'])
+            (ws2 / 'docs/reports').mkdir(parents=True)
+            (ws2 / 'docs/reports/index.html').write_text('<h1>Generated during build</h1>')
+            self.assertEqual(
+                mod.main([
+                    'copy',
+                    f'--workspace={ws2}',
+                    f'--html-dir={html2}',
+                    '--static-dirs=docs/reports docs/static',
+                ]),
+                0,
+            )
+            self.assertEqual((html2 / 'docs/reports/index.html').read_text(), '<h1>Generated during build</h1>')
+            self.assertFalse((html2 / 'docs/static').exists())
+
     def test_static_passthrough_rejects_symlinks_hardlinks_traversal_collisions_and_reserved(self):
         mod = _load_passthrough()
         with tempfile.TemporaryDirectory() as tmp:
@@ -203,6 +239,17 @@ class BuildManualActionTests(unittest.TestCase):
             (ws / 'docs/static/ok.txt').write_text('ok')
             secret = root / 'secret.txt'
             secret.write_text('secret')
+
+            # Unsafe static-dirs tokens fail.
+            for bad_dirs in (
+                'docs/reports ../escape',
+                'docs/reports /etc',
+                'docs/reports pr/1',
+                'docs/reports docs',
+                'docs/reports\x00docs/static',
+            ):
+                with self.subTest(static_dirs=bad_dirs), self.assertRaises(ValueError):
+                    mod.resolve_passthrough(ws, static_dirs=bad_dirs)
 
             # External static-dir without static-destination fails.
             ext = root / 'ext'

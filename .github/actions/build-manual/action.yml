@@ -48,6 +48,12 @@ inputs:
     description: Task CLI version to provision via setup-task.
     required: false
     default: '3.54.0'
+  static-dirs:
+    description: >-
+      Whitespace-separated repository-relative static directories to reserve in
+      MANUAL_STATIC_DIRS and copy into artifacts/manual/html/ when present.
+    required: false
+    default: 'docs/reports docs/static'
 outputs:
   brand-css:
     description: Path to the staged shared brand.css stylesheet.
@@ -118,12 +124,14 @@ runs:
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
+        INPUT_STATIC_DIRS: ${{ inputs.static-dirs }}
         INPUT_STATIC_DIR: ${{ inputs.static-dir }}
         INPUT_STATIC_DESTINATION: ${{ inputs.static-destination }}
       run: |
         set -euo pipefail
         static_dirs=$(python3 "${ACTION_PATH}/static_passthrough.py" env \
           --workspace=. \
+          --static-dirs="${INPUT_STATIC_DIRS}" \
           --static-dir="${INPUT_STATIC_DIR}" \
           --static-destination="${INPUT_STATIC_DESTINATION}")
         echo "static_dirs=${static_dirs}" >> "${GITHUB_OUTPUT}"
@@ -138,6 +146,7 @@ runs:
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
+        INPUT_STATIC_DIRS: ${{ inputs.static-dirs }}
         INPUT_STATIC_DIR: ${{ inputs.static-dir }}
         INPUT_STATIC_DESTINATION: ${{ inputs.static-destination }}
       run: |
@@ -145,6 +154,7 @@ runs:
         python3 "${ACTION_PATH}/static_passthrough.py" copy \
           --workspace=. \
           --html-dir=artifacts/manual/html \
+          --static-dirs="${INPUT_STATIC_DIRS}" \
           --static-dir="${INPUT_STATIC_DIR}" \
           --static-destination="${INPUT_STATIC_DESTINATION}"
     - name: Verify repository manual
