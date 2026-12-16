@@ -28,6 +28,18 @@ inputs:
     description: Destination path for the staged shared brand.css stylesheet.
     required: false
     default: artifacts/manual/brand.css
+  static-dir:
+    description: >-
+      Optional directory of static assets to copy into the built manual HTML.
+      When unset, docs/static is passed through automatically if present.
+    required: false
+    default: ''
+  static-destination:
+    description: >-
+      Optional path relative to artifacts/manual/html for static-dir
+      (defaults to static-dir when relative inside the workspace).
+    required: false
+    default: ''
   python-version:
     description: Python version to provision via setup-uv.
     required: false
@@ -101,12 +113,40 @@ runs:
         mkdir -p "$(dirname "${DEST_PATH}")"
         cp "${brand_css}" "${DEST_PATH}"
         echo "brand_css=${DEST_PATH}" >> "${GITHUB_OUTPUT}"
+    - name: Resolve static asset passthrough
+      id: static-env
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_STATIC_DIR: ${{ inputs.static-dir }}
+        INPUT_STATIC_DESTINATION: ${{ inputs.static-destination }}
+      run: |
+        set -euo pipefail
+        static_dirs=$(python3 "${ACTION_PATH}/static_passthrough.py" env \
+          --workspace "." \
+          --static-dir "${INPUT_STATIC_DIR}" \
+          --static-destination "${INPUT_STATIC_DESTINATION}")
+        echo "static_dirs=${static_dirs}" >> "${GITHUB_OUTPUT}"
     - name: Build repository manual
       shell: bash
       env:
         MANUAL_VERSION: ${{ inputs.version }}
         SOURCE_COMMIT: ${{ inputs.source-commit }}
+        MANUAL_STATIC_DIRS: ${{ steps.static-env.outputs.static_dirs }}
       run: task manual:build
+    - name: Copy static assets into built manual
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_STATIC_DIR: ${{ inputs.static-dir }}
+        INPUT_STATIC_DESTINATION: ${{ inputs.static-destination }}
+      run: |
+        set -euo pipefail
+        python3 "${ACTION_PATH}/static_passthrough.py" copy \
+          --workspace "." \
+          --html-dir "artifacts/manual/html" \
+          --static-dir "${INPUT_STATIC_DIR}" \
+          --static-destination "${INPUT_STATIC_DESTINATION}"
     - name: Verify repository manual
       shell: bash
       run: task manual:verify
