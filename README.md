@@ -181,8 +181,8 @@ repository too, so changing a helper means a follow-up bump of that pin.
 ### Static asset passthrough
 
 Repositories with pre-built or generated static files (such as assembled fixture
-reports or images) can pass them through into `artifacts/manual/html/` without a
-custom copy step in `Taskfile.yml` or raw HTML links:
+reports, HTML viewers, or images) can pass them through into `artifacts/manual/html/`
+without a custom copy step in `Taskfile.yml` or raw HTML links:
 
 - **Default directory:** When `docs/static/` exists, `.github/actions/build-manual`
   copies it to `artifacts/manual/html/docs/static/` after `task manual:build` and
@@ -190,14 +190,19 @@ custom copy step in `Taskfile.yml` or raw HTML links:
 - **Action inputs:** Pass `static-dir` (and optional `static-destination` relative to
   `artifacts/manual/html/`, defaulting to `static-dir` when relative inside the
   repository) to copy a generated directory such as `${{ runner.temp }}/reports` into
-  the built site before verification and packaging. Symlinks, special files, path
-  traversal, and reserved destinations (`pr/`, `assets/`, top-level manual pages,
-  `build.json`, `search.json`, `.nojekyll`) are refused.
+  the built site before verification and packaging. Place static assets under a
+  `docs/` subdirectory (such as `docs/static/` or `docs/reports/`) so relative links
+  from `docs/*.md` match the built `docs/*.html` layout; assets at the site root are
+  linked from `docs/*.md` using `../`. Symlinks, hard links, special files, path
+  traversal, overlapping or case-colliding directories, overwriting existing manual
+  files with differing bytes, and reserved destinations (`pr/`, `docs`, `assets/`,
+  top-level manual pages, `build.json`, `search.json`, `sitemap.xml*`, `.nojekyll`)
+  are refused.
 - **Shared builder template:** [the repository-manual builder](templates/repository-manual/build.py)
   also reads `docs/static/`, optional `"static_dirs"` entries in
-  `tools/manual/manual.json`, and `MANUAL_STATIC_DIRS` so relative Markdown links into
-  those directories stay local manual links instead of rewriting to GitHub `blob/`
-  URLs, and local `task manual:build` runs match CI output.
+  `tools/manual/manual.json`, and `MANUAL_STATIC_DIRS` so relative Markdown links to
+  non-Markdown assets inside those directories stay local manual links instead of
+  rewriting to GitHub `blob/` URLs, and local `task manual:build` runs match CI output.
 
 ## Compatibility and rollback
 

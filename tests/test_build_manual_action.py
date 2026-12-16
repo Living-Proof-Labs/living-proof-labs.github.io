@@ -74,6 +74,22 @@ class BuildManualActionTests(unittest.TestCase):
             build_step['env'].get('MANUAL_STATIC_DIRS'),
             '${{ steps.static-env.outputs.static_dirs }}',
         )
+        env_step = next(s for s in steps if s.get('name') == 'Resolve static asset passthrough')
+        self.assertIn('--static-dir="${INPUT_STATIC_DIR}"', env_step['run'])
+        self.assertIn('--static-destination="${INPUT_STATIC_DESTINATION}"', env_step['run'])
+
+    def test_passthrough_and_template_constants_stay_in_parity(self):
+        mod = _load_passthrough()
+        text = TEMPLATE_BUILD_PATH.read_text(encoding='utf-8')
+        match = re.search(
+            r'RESERVED_STATIC_TOP_LEVEL\s*=\s*frozenset\(\s*(\{.*?\})\s*\)',
+            text,
+            re.S,
+        )
+        self.assertIsNotNone(match)
+        template_reserved = set(eval(match.group(1), {'__builtins__': {}}))  # noqa: S307
+        self.assertEqual(template_reserved, set(mod.RESERVED_TOP_LEVEL))
+        self.assertIn(f'DEFAULT_STATIC_DIR = "{mod.DEFAULT_STATIC_DIR}"', text)
 
     def test_no_node20_third_party_action_pins_remain(self):
         files = sorted((ROOT / '.github').rglob('*.yml')) + sorted((ROOT / '.github').rglob('*.yaml'))
@@ -150,7 +166,7 @@ class BuildManualActionTests(unittest.TestCase):
             self.assertEqual((html / 'docs/reports/index.html').read_text(), '<h1>Report</h1>')
             self.assertEqual((html / 'docs/reports/runs/r1/data.json').read_text(), '{"ok":true}')
 
-            # Repeating copy is idempotent.
+            # Repeating copy with identical bytes is idempotent.
             self.assertEqual(
                 mod.main([
                     'copy',
@@ -162,45 +178,94 @@ class BuildManualActionTests(unittest.TestCase):
                 0,
             )
 
-    def test_static_passthrough_rejects_symlinks_traversal_and_reserved_paths(self):
+            # Leading '-' argument works with '=' flag syntax as action.yml uses.
+            dash_dir = ws / '-custom'
+            dash_dir.mkdir()
+            (dash_dir / 'ok.txt').write_text('dash')
+            self.assertEqual(
+                mod.main([
+                    'copy',
+                    f'--workspace={ws}',
+                    f'--html-dir={html}',
+                    '--static-dir=-custom',
+                    '--static-destination=docs/dash',
+                ]),
+                0,
+            )
+            self.assertEqual((html / 'docs/dash/ok.txt').read_text(), 'dash')
+
+    def test_static_passthrough_rejects_symlinks_hardlinks_traversal_collisions_and_reserved(self):
         mod = _load_passthrough()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             ws = root / 'repo'
             (ws / 'docs/static').mkdir(parents=True)
             (ws / 'docs/static/ok.txt').write_text('ok')
-            (root / 'secret.txt').write_text('secret')
+            secret = root / 'secret.txt'
+            secret.write_text('secret')
 
             # External static-dir without static-destination fails.
             ext = root / 'ext'
             ext.mkdir()
+            (ext / 'a.txt').write_text('a')
             with self.assertRaisesRegex(ValueError, 'static-destination is required'):
                 mod.resolve_passthrough(ws, static_dir=str(ext))
 
-            # Missing explicit static-dir fails.
+            # static-destination without static-dir fails.
+            with self.assertRaisesRegex(ValueError, 'static-destination requires static-dir'):
+                mod.resolve_passthrough(ws, static_destination='docs/reports')
+
+            # Missing explicit static-dir and file static-dir fail.
             with self.assertRaisesRegex(ValueError, 'does not exist'):
                 mod.resolve_passthrough(ws, static_dir='docs/missing')
+            regular = ws / 'file.txt'
+            regular.write_text('not a dir')
+            with self.assertRaisesRegex(ValueError, 'not a directory'):
+                mod.resolve_passthrough(ws, static_dir='file.txt')
 
-            # Reserved destinations and path traversal fail.
+            # '..' in relative or absolute static-dir fails.
+            with self.assertRaisesRegex(ValueError, r'\.\.'):
+                mod.resolve_passthrough(ws, static_dir='../ext', static_destination='docs/reports')
+            with self.assertRaisesRegex(ValueError, r'\.\.'):
+                mod.resolve_passthrough(ws, static_dir=f'{ws}/docs/../ext', static_destination='docs/reports')
+
+            # Reserved destinations, control characters, and path traversal fail.
             for bad in (
                 'pr',
                 'pr/1',
                 'PR/1',
+                'docs',
+                'DOCS/',
                 'assets',
                 'assets/brand.css',
                 'index.html',
+                'agents.html',
                 'build.json',
+                'sitemap.xml',
+                'sitemap.xml.gz',
                 '../escape',
                 '/abs/path',
                 '.hidden/dir',
                 'docs/../reports',
+                'docs/reports\nline',
+                'docs/reports\rline',
+                'docs/reports\tline',
+                'docs/reports\x7f',
             ):
                 with self.subTest(dest=bad), self.assertRaises(ValueError):
                     mod.resolve_passthrough(ws, static_dir=str(ext), static_destination=bad)
 
-            # Conflicting source for docs/static fails.
+            # Control characters in static-dir fail.
+            with self.assertRaises(ValueError):
+                mod.resolve_passthrough(ws, static_dir='docs/reports\n', static_destination='docs/reports')
+
+            # Conflicting source, overlapping prefix, and case collision fail.
             with self.assertRaisesRegex(ValueError, 'Conflicting static sources'):
                 mod.resolve_passthrough(ws, static_dir=str(ext), static_destination='docs/static')
+            with self.assertRaisesRegex(ValueError, 'Overlapping static destinations'):
+                mod.resolve_passthrough(ws, static_dir=str(ext), static_destination='docs/static/sub')
+            with self.assertRaisesRegex(ValueError, 'Case-colliding static destinations'):
+                mod.resolve_passthrough(ws, static_dir=str(ext), static_destination='docs/Static')
 
             # Relative static-dir inside workspace defaults destination to its relative path.
             (ws / 'docs/reports').mkdir(parents=True)
@@ -209,16 +274,62 @@ class BuildManualActionTests(unittest.TestCase):
             self.assertEqual(rel_prefixes, ['docs/static', 'docs/reports'])
             self.assertEqual([d for _s, d in rel_pairs], ['docs/static', 'docs/reports'])
 
-            # Colliding static destination with existing HTML file fails.
+            # Absolute static-dir inside workspace still enforces ancestor symlink checks.
+            outside_dir = root / 'outside'
+            (outside_dir / 'nested').mkdir(parents=True)
+            (outside_dir / 'nested/leak.txt').write_text('leak')
+            (ws / 'docs/sym').symlink_to(outside_dir)
+            with self.assertRaisesRegex(ValueError, 'symlink'):
+                mod.resolve_passthrough(
+                    ws,
+                    static_dir=str(ws / 'docs/sym/nested'),
+                    static_destination='docs/reports',
+                )
+            (ws / 'docs/sym').unlink()
+
+            # Colliding static destination with existing file or differing-byte file fails.
             html = ws / 'artifacts/manual/html'
             (html / 'docs').mkdir(parents=True)
             (html / 'docs/gallery.html').write_text('<h1>Gallery</h1>')
             with self.assertRaisesRegex(ValueError, 'collides with existing file'):
-                mod.copy_static_tree(ext, html, 'docs/gallery.html')
+                mod.copy_static_tree(ext, html, 'docs/gallery.html', workspace=ws)
+
+            (html / 'docs/other').mkdir(parents=True)
+            (html / 'docs/other/a.txt').write_text('different-bytes')
+            with self.assertRaisesRegex(ValueError, 'different bytes'):
+                mod.copy_static_tree(ext, html, 'docs/other', workspace=ws)
+
+            # Dangling symlink target inside dest_root fails without writing outside html_root.
+            (html / 'docs/other/a.txt').unlink()
+            outside_target = root / 'pwned.txt'
+            (html / 'docs/other/a.txt').symlink_to(outside_target)
+            with self.assertRaisesRegex(ValueError, 'symlink'):
+                mod.copy_static_tree(ext, html, 'docs/other', workspace=ws)
+            self.assertFalse(outside_target.exists())
+
+            # Symlinked html_root fails.
+            sym_html = ws / 'artifacts/manual/sym-html'
+            sym_html.symlink_to(outside_dir)
+            with self.assertRaisesRegex(ValueError, 'symlink'):
+                mod.copy_static_tree(ext, sym_html, 'docs/custom', workspace=ws)
+
+            # Hard link inside static directory fails.
+            hardlink = ws / 'docs/static/hardlink.txt'
+            os.link(secret, hardlink)
+            with self.assertRaisesRegex(ValueError, 'hard link'):
+                mod.resolve_passthrough(ws)
+            hardlink.unlink()
+
+            # Special file (FIFO) inside static directory fails.
+            fifo = ws / 'docs/static/pipe'
+            os.mkfifo(fifo)
+            with self.assertRaisesRegex(ValueError, 'unsupported file type'):
+                mod.resolve_passthrough(ws)
+            fifo.unlink()
 
             # Symlink inside static directory fails.
             link = ws / 'docs/static/leak.txt'
-            link.symlink_to(root / 'secret.txt')
+            link.symlink_to(secret)
             with self.assertRaisesRegex(ValueError, 'symlink'):
                 mod.resolve_passthrough(ws)
             link.unlink()
@@ -239,34 +350,32 @@ class BuildManualActionTests(unittest.TestCase):
             (ws / 'docs/static/charts').mkdir(parents=True)
             (ws / 'docs/static/charts/plot.svg').write_bytes(b'<svg>ok</svg>')
             (ws / 'docs/static/summary.html').write_text('<h1>Static Summary</h1>')
+            (ws / 'docs/static/notes.md').write_text('# Raw notes\n')
 
-            # External generated reports (not in workspace before build.py, configured via MANUAL_STATIC_DIRS).
+            # External generated reports (populated after build.py, configured via MANUAL_STATIC_DIRS).
             ext_reports = root / 'generated-reports'
             (ext_reports / 'runs/r1').mkdir(parents=True)
             (ext_reports / 'index.html').write_text('<h1>Generated Report</h1>')
             (ext_reports / 'runs/r1/detail.html').write_text('<h1>Run Detail</h1>')
 
             shutil.copy2(TEMPLATE_BUILD_PATH, ws / 'tools/manual/build.py')
-            (ws / 'tools/manual/manual.json').write_text(
-                json.dumps(
+            manual_cfg = {
+                'repository': 'demo-repo',
+                'title': 'Demo Repo',
+                'kind': 'action',
+                'action': 'action.yml',
+                'contract_sections': ['Usage'],
+                'example_sections': ['Usage'],
+                'static_dirs': ['docs/reports'],
+                'related': [
                     {
-                        'repository': 'demo-repo',
-                        'title': 'Demo Repo',
-                        'kind': 'action',
-                        'action': 'action.yml',
-                        'contract_sections': ['Usage'],
-                        'example_sections': ['Usage'],
-                        'static_dirs': ['docs/reports'],
-                        'related': [
-                            {
-                                'title': 'Root',
-                                'url': 'https://docs.livingprooflabs.com/',
-                                'scope': 'Organization root.',
-                            }
-                        ],
+                        'title': 'Root',
+                        'url': 'https://docs.livingprooflabs.com/',
+                        'scope': 'Organization root.',
                     }
-                )
-            )
+                ],
+            }
+            (ws / 'tools/manual/manual.json').write_text(json.dumps(manual_cfg))
             (ws / 'tools/manual/mkdocs.yml').write_text(
                 'site_name: Demo Repo\n'
                 'site_url: https://docs.livingprooflabs.com/demo-repo/\n'
@@ -288,21 +397,24 @@ class BuildManualActionTests(unittest.TestCase):
                 '# Demo Repo\n\n'
                 '## Usage\n\n'
                 '- [Report dir](docs/reports/)\n'
-                '- [Static chart](docs/static/charts/plot.svg)\n'
+                '- [Report with title](docs/reports/index.html "Fixture report")\n'
+                '- ![Static chart](docs/static/charts/plot.svg)\n'
                 '- [Source mkdocs](tools/manual/mkdocs.yml)\n'
             )
             (ws / 'docs/index.md').write_text(
                 '# Demo Repo\n\n'
                 '- [Gallery](gallery.md)\n'
-                '- [Direct report](reports/index.html)\n'
+                '- [Direct report](reports/index.html?view=summary#top)\n'
                 '- [Direct static](static/summary.html)\n'
             )
             (ws / 'docs/gallery.md').write_text(
                 '# Gallery\n\n'
                 '- [Open assembled report](reports/index.html)\n'
                 '- [Open report dir](reports/)\n'
+                '- [Open report with title](reports/index.html "Gallery")\n'
                 '- [Open static summary](static/summary.html)\n'
-                '- [Chart](static/charts/plot.svg)\n'
+                '- ![Chart](static/charts/plot.svg)\n'
+                '- [Raw markdown stays blob](static/notes.md)\n'
                 '- [Build script](../tools/manual/build.py)\n'
             )
             (ws / 'docs/contribute.md').write_text('# Contribute\n\nSee [Help](../help.md).\n')
@@ -328,9 +440,9 @@ class BuildManualActionTests(unittest.TestCase):
                     sys.executable,
                     str(PASSTHROUGH_PATH),
                     'env',
-                    '--workspace', str(ws),
-                    '--static-dir', str(ext_reports),
-                    '--static-destination', 'docs/reports',
+                    f'--workspace={ws}',
+                    f'--static-dir={ext_reports}',
+                    '--static-destination=docs/reports',
                 ],
                 text=True,
             ).strip()
@@ -346,10 +458,10 @@ class BuildManualActionTests(unittest.TestCase):
 
             rc = mod.main([
                 'copy',
-                '--workspace', str(ws),
-                '--html-dir', str(ws / 'artifacts/manual/html'),
-                '--static-dir', str(ext_reports),
-                '--static-destination', 'docs/reports',
+                f'--workspace={ws}',
+                f'--html-dir={ws / "artifacts/manual/html"}',
+                f'--static-dir={ext_reports}',
+                '--static-destination=docs/reports',
             ])
             self.assertEqual(rc, 0)
 
@@ -362,28 +474,56 @@ class BuildManualActionTests(unittest.TestCase):
             gallery_html = (html / 'docs/gallery.html').read_text()
             self.assertIn('href="reports/index.html"', gallery_html)
             self.assertIn('href="reports/"', gallery_html)
+            self.assertIn('href="reports/index.html" title="Gallery"', gallery_html)
             self.assertIn('href="static/summary.html"', gallery_html)
-            self.assertIn('href="static/charts/plot.svg"', gallery_html)
+            self.assertIn('src="static/charts/plot.svg"', gallery_html)
+            self.assertIn(f'https://github.com/Living-Proof-Labs/demo-repo/blob/{commit}/docs/static/notes.md', gallery_html)
             self.assertIn(f'https://github.com/Living-Proof-Labs/demo-repo/blob/{commit}/tools/manual/build.py', gallery_html)
 
             index_html = (html / 'index.html').read_text()
-            self.assertIn('href="docs/reports/index.html"', index_html)
+            self.assertIn('href="docs/reports/index.html?view=summary#top"', index_html)
             self.assertIn('href="docs/static/summary.html"', index_html)
 
-            overview_html = (html / 'overview.html').read_text()
-            self.assertIn('href="docs/reports/"', overview_html)
-            self.assertIn('href="docs/static/charts/plot.svg"', overview_html)
-            self.assertIn(f'https://github.com/Living-Proof-Labs/demo-repo/blob/{commit}/tools/manual/mkdocs.yml', overview_html)
+            for page_name in ('overview.html', 'contracts.html', 'inputs.html'):
+                content = (html / page_name).read_text()
+                self.assertIn('href="docs/reports/"', content, page_name)
+                self.assertIn('href="docs/reports/index.html" title="Fixture report"', content, page_name)
+                self.assertIn('src="docs/static/charts/plot.svg"', content, page_name)
+                self.assertIn(
+                    f'https://github.com/Living-Proof-Labs/demo-repo/blob/{commit}/tools/manual/mkdocs.yml',
+                    content,
+                    page_name,
+                )
 
             build_json = json.loads((html / 'build.json').read_text())
             self.assertEqual(build_json['static_dirs'], ['docs/static', 'docs/reports'])
 
-            # Also verify standalone local build.py without static_dirs in manual.json or MANUAL_STATIC_DIRS.
-            manual_cfg = json.loads((ws / 'tools/manual/manual.json').read_text())
-            del manual_cfg['static_dirs']
-            (ws / 'tools/manual/manual.json').write_text(json.dumps(manual_cfg))
+            # Verify local build.py with manual.json static_dirs WITHOUT MANUAL_STATIC_DIRS set.
             local_env = dict(os.environ, SOURCE_COMMIT=commit)
             local_env.pop('MANUAL_STATIC_DIRS', None)
+            subprocess.run(
+                [sys.executable, str(ws / 'tools/manual/build.py')],
+                cwd=ws,
+                env=local_env,
+                check=True,
+            )
+            self.assertIn('href="reports/index.html"', (html / 'docs/gallery.html').read_text())
+
+            # Verify invalid MANUAL_STATIC_DIRS fails loudly.
+            bad_env = dict(local_env, MANUAL_STATIC_DIRS='["docs/static", "docs/Static"]')
+            bad_run = subprocess.run(
+                [sys.executable, str(ws / 'tools/manual/build.py')],
+                cwd=ws,
+                env=bad_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad_run.returncode, 0)
+            self.assertIn('Case-colliding', bad_run.stderr)
+
+            # Verify standalone local build.py without static_dirs in manual.json or MANUAL_STATIC_DIRS.
+            del manual_cfg['static_dirs']
+            (ws / 'tools/manual/manual.json').write_text(json.dumps(manual_cfg))
             subprocess.run(
                 [sys.executable, str(ws / 'tools/manual/build.py')],
                 cwd=ws,

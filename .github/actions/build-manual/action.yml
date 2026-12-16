@@ -31,7 +31,7 @@ inputs:
   static-dir:
     description: >-
       Optional directory of static assets to copy into the built manual HTML.
-      When unset, docs/static is passed through automatically if present.
+      Existing docs/static directories are always passed through automatically.
     required: false
     default: ''
   static-destination:
@@ -123,9 +123,9 @@ runs:
       run: |
         set -euo pipefail
         static_dirs=$(python3 "${ACTION_PATH}/static_passthrough.py" env \
-          --workspace "." \
-          --static-dir "${INPUT_STATIC_DIR}" \
-          --static-destination "${INPUT_STATIC_DESTINATION}")
+          --workspace=. \
+          --static-dir="${INPUT_STATIC_DIR}" \
+          --static-destination="${INPUT_STATIC_DESTINATION}")
         echo "static_dirs=${static_dirs}" >> "${GITHUB_OUTPUT}"
     - name: Build repository manual
       shell: bash
@@ -143,10 +143,10 @@ runs:
       run: |
         set -euo pipefail
         python3 "${ACTION_PATH}/static_passthrough.py" copy \
-          --workspace "." \
-          --html-dir "artifacts/manual/html" \
-          --static-dir "${INPUT_STATIC_DIR}" \
-          --static-destination "${INPUT_STATIC_DESTINATION}"
+          --workspace=. \
+          --html-dir=artifacts/manual/html \
+          --static-dir="${INPUT_STATIC_DIR}" \
+          --static-destination="${INPUT_STATIC_DESTINATION}"
     - name: Verify repository manual
       shell: bash
       run: task manual:verify
