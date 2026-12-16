@@ -178,6 +178,15 @@ PR; no `pull_request_target` trigger is used. Pin the caller to a commit of this
 repository; the shared workflow pins its own helper actions to a commit of this
 repository too, so changing a helper means a follow-up bump of that pin.
 
+When `release-workflow` is set, `.github/actions/publish-pr-previews` waits up to
+`release-bundle-wait-seconds` (default `120`) for an active release workflow run
+on the release commit to upload its Pages bundle, and settles same-run readback
+by `artifact-name` (default `github-pages`) before returning. Callers can set
+`allow-missing-release-bundle: 'true'` and gate deployment on
+`steps.<id>.outputs.published == 'true'` (already enabled in
+`.github/workflows/publish-pr-previews.yml`) so missing or expired release bundles
+leave GitHub Pages unchanged cleanly instead of failing.
+
 ### Static asset passthrough
 
 Repositories with pre-built or generated static files (such as assembled fixture

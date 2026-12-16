@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import os
 import re
 import tarfile
 import tempfile
@@ -14,6 +15,9 @@ import urllib.error
 import urllib.parse
 import zipfile
 from pathlib import Path
+from unittest import mock
+
+import yaml
 
 _SCRIPT_PATH = (
     Path(__file__).resolve().parent.parent
@@ -449,6 +453,317 @@ class ReleaseBundleRestoreTests(unittest.TestCase):
                     get_bytes=lambda _: self.fail("Should not download another artifact"),
                 )
             self.assertFalse(target.exists())
+
+    @staticmethod
+    def _release_bundle_zip(*, version: str = "1.8.0", commit: str = SHA_A, edition: str = "release") -> bytes:
+        metadata = {"edition": edition, "version": version, "source_commit": commit}
+        output = io.BytesIO()
+        with zipfile.ZipFile(output, "w") as zf:
+            zf.writestr(
+                "artifact.tar",
+                _make_tar_bytes(
+                    [
+                        ("index.html", b"<h1>Release manual</h1>", None, None),
+                        ("build.json", json.dumps(metadata).encode(), None, None),
+                    ]
+                ),
+            )
+        return output.getvalue()
+
+    def test_restores_from_in_progress_release_run_to_avoid_concurrency_deadlock(self) -> None:
+        artifact_name = f"github-pages-v1.8.0-{SHA_A}-17-1"
+        bundle_zip = self._release_bundle_zip()
+        run_queries: list[str] = []
+
+        def api(url: str) -> dict:
+            if "/workflows/release.yml/runs?" in url:
+                run_queries.append(url)
+                self.assertNotIn("status=success", url)
+                return {
+                    "workflow_runs": [
+                        {
+                            "id": 17,
+                            "run_attempt": 1,
+                            "head_sha": SHA_A,
+                            "head_branch": "main",
+                            "event": "push",
+                            "status": "in_progress",
+                            "conclusion": None,
+                            "head_repository": {"full_name": REPO},
+                        }
+                    ]
+                }
+            return {"artifacts": [{"id": 3, "name": artifact_name, "expired": False}]}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "release"
+            publish_pr_previews.restore_release(
+                repo=REPO, workflow="release.yml", branch="main", tag="v1.8.0",
+                commit=SHA_A, target=target, get_json=api, get_bytes=lambda _: bundle_zip,
+            )
+            self.assertTrue((target / "index.html").is_file())
+            self.assertEqual(len(run_queries), 1)
+
+    def test_waits_for_active_release_run_to_upload_bundle_and_succeeds(self) -> None:
+        artifact_name = f"github-pages-v1.8.0-{SHA_A}-17-1"
+        bundle_zip = self._release_bundle_zip()
+        clock = [0.0]
+        sleeps: list[float] = []
+        poll = [0]
+
+        def monotonic() -> float:
+            return clock[0]
+
+        def sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            clock[0] += seconds
+
+        def api(url: str) -> dict:
+            if "/workflows/release.yml/runs?" in url:
+                poll[0] += 1
+                return {
+                    "workflow_runs": [
+                        {
+                            "id": 17,
+                            "run_attempt": 1,
+                            "head_sha": SHA_A,
+                            "head_branch": "main",
+                            "event": "push",
+                            "status": "in_progress",
+                            "conclusion": None,
+                            "head_repository": {"full_name": REPO},
+                        }
+                    ]
+                }
+            if poll[0] < 3:
+                return {"artifacts": []}
+            return {"artifacts": [{"id": 3, "name": artifact_name, "expired": False}]}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "release"
+            publish_pr_previews.restore_release(
+                repo=REPO, workflow="release.yml", branch="main", tag="v1.8.0",
+                commit=SHA_A, target=target, get_json=api, get_bytes=lambda _: bundle_zip,
+                wait_seconds=60.0, poll_interval=10.0, sleep_fn=sleep, monotonic_fn=monotonic,
+            )
+            self.assertTrue((target / "index.html").is_file())
+            self.assertEqual(sleeps, [10.0, 10.0])
+
+    def test_does_not_wait_when_all_matching_runs_completed_without_bundle(self) -> None:
+        sleeps: list[float] = []
+
+        def api(url: str) -> dict:
+            if "/workflows/release.yml/runs?" in url:
+                return {
+                    "workflow_runs": [
+                        {
+                            "id": 17,
+                            "run_attempt": 1,
+                            "head_sha": SHA_A,
+                            "head_branch": "main",
+                            "event": "push",
+                            "status": "completed",
+                            "conclusion": "failure",
+                            "head_repository": {"full_name": REPO},
+                        }
+                    ]
+                }
+            self.fail("Should not fetch artifacts for failed completed run")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "release"
+            with self.assertRaises(publish_pr_previews.MissingReleaseBundleError):
+                publish_pr_previews.restore_release(
+                    repo=REPO, workflow="release.yml", branch="main", tag="v1.8.0",
+                    commit=SHA_A, target=target, get_json=api,
+                    get_bytes=lambda _: self.fail("Should not download"),
+                    wait_seconds=120.0, poll_interval=10.0,
+                    sleep_fn=sleeps.append, monotonic_fn=lambda: 0.0,
+                )
+            self.assertEqual(sleeps, [])
+            self.assertFalse(target.exists())
+
+    def test_expired_bundle_stops_unless_newer_run_is_active(self) -> None:
+        old_name = f"github-pages-v1.8.0-{SHA_A}-17-1"
+        new_name = f"github-pages-v1.8.0-{SHA_A}-18-1"
+        bundle_zip = self._release_bundle_zip()
+
+        sleeps: list[float] = []
+
+        def api_only_expired(url: str) -> dict:
+            if "/workflows/release.yml/runs?" in url:
+                return {
+                    "workflow_runs": [
+                        {
+                            "id": 17, "run_attempt": 1, "head_sha": SHA_A, "head_branch": "main",
+                            "event": "push", "status": "completed", "conclusion": "success",
+                            "head_repository": {"full_name": REPO},
+                        }
+                    ]
+                }
+            return {"artifacts": [{"id": 2, "name": old_name, "expired": True}]}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "release"
+            with self.assertRaises(publish_pr_previews.MissingReleaseBundleError):
+                publish_pr_previews.restore_release(
+                    repo=REPO, workflow="release.yml", branch="main", tag="v1.8.0",
+                    commit=SHA_A, target=target, get_json=api_only_expired,
+                    get_bytes=lambda _: self.fail("Should not download expired"),
+                    wait_seconds=120.0, sleep_fn=sleeps.append, monotonic_fn=lambda: 0.0,
+                )
+            self.assertEqual(sleeps, [])
+
+        clock = [0.0]
+        sleeps2: list[float] = []
+        poll = [0]
+
+        def api_expired_plus_active(url: str) -> dict:
+            if "/workflows/release.yml/runs?" in url:
+                poll[0] += 1
+                return {
+                    "workflow_runs": [
+                        {
+                            "id": 17, "run_attempt": 1, "head_sha": SHA_A, "head_branch": "main",
+                            "event": "push", "status": "completed", "conclusion": "success",
+                            "head_repository": {"full_name": REPO},
+                        },
+                        {
+                            "id": 18, "run_attempt": 1, "head_sha": SHA_A, "head_branch": "main",
+                            "event": "push", "status": "in_progress", "conclusion": None,
+                            "head_repository": {"full_name": REPO},
+                        },
+                    ]
+                }
+            if "/runs/17/" in url:
+                return {"artifacts": [{"id": 2, "name": old_name, "expired": True}]}
+            if poll[0] < 2:
+                return {"artifacts": []}
+            return {"artifacts": [{"id": 3, "name": new_name, "expired": False}]}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "release"
+            publish_pr_previews.restore_release(
+                repo=REPO, workflow="release.yml", branch="main", tag="v1.8.0",
+                commit=SHA_A, target=target, get_json=api_expired_plus_active,
+                get_bytes=lambda _: bundle_zip,
+                wait_seconds=60.0, poll_interval=10.0,
+                sleep_fn=lambda s: (sleeps2.append(s), clock.__setitem__(0, clock[0] + s)),
+                monotonic_fn=lambda: clock[0],
+            )
+            self.assertEqual(sleeps2, [10.0])
+            self.assertTrue((target / "index.html").is_file())
+
+    def test_empty_runs_grace_bounds_wait_when_no_run_exists(self) -> None:
+        clock = [0.0]
+        sleeps: list[float] = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "release"
+            with self.assertRaises(publish_pr_previews.MissingReleaseBundleError):
+                publish_pr_previews.restore_release(
+                    repo=REPO, workflow="release.yml", branch="main", tag="v1.8.0",
+                    commit=SHA_A, target=target, get_json=lambda _: {"workflow_runs": []},
+                    get_bytes=lambda _: self.fail("Should not download"),
+                    wait_seconds=120.0, poll_interval=10.0, empty_runs_grace=15.0,
+                    sleep_fn=lambda s: (sleeps.append(s), clock.__setitem__(0, clock[0] + s)),
+                    monotonic_fn=lambda: clock[0],
+                )
+            self.assertEqual(sleeps, [10.0, 10.0])
+
+    def test_cli_restore_release_allow_missing_and_integrity_checks(self) -> None:
+        artifact_name = f"github-pages-v1.8.0-{SHA_A}-17-1"
+        valid_zip = self._release_bundle_zip()
+        bad_zip = self._release_bundle_zip(version="9.9.9")
+
+        def run_cli(get_json, get_bytes, extra_args: list[str], target: Path, out_file: Path) -> int:
+            with (
+                mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok", "GITHUB_OUTPUT": str(out_file)}),
+                mock.patch.object(publish_pr_previews, "make_client", return_value=(get_json, get_bytes)),
+            ):
+                return publish_pr_previews.main([
+                    "restore-release",
+                    "--repo", REPO, "--workflow", "release.yml", "--branch", "main",
+                    "--tag", "v1.8.0", "--commit", SHA_A, "--target", str(target),
+                    *extra_args,
+                ])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out1 = root / "out1.txt"
+            target1 = root / "target1"
+            rc = run_cli(
+                lambda _: {"workflow_runs": []},
+                lambda _: self.fail("no download"),
+                ["--allow-missing"],
+                target1,
+                out1,
+            )
+            self.assertEqual(rc, 0)
+            self.assertFalse(target1.exists())
+            self.assertEqual(out1.read_text(encoding="utf-8"), "restored=false\n")
+
+            def api_found(url: str) -> dict:
+                if "/runs?" in url:
+                    return {
+                        "workflow_runs": [
+                            {
+                                "id": 17, "run_attempt": 1, "head_sha": SHA_A, "head_branch": "main",
+                                "event": "push", "status": "completed", "conclusion": "success",
+                                "head_repository": {"full_name": REPO},
+                            }
+                        ]
+                    }
+                return {"artifacts": [{"id": 3, "name": artifact_name, "expired": False}]}
+
+            out2 = root / "out2.txt"
+            target2 = root / "target2"
+            rc2 = run_cli(api_found, lambda _: valid_zip, ["--allow-missing"], target2, out2)
+            self.assertEqual(rc2, 0)
+            self.assertTrue((target2 / "index.html").is_file())
+            self.assertEqual(out2.read_text(encoding="utf-8"), "restored=true\n")
+
+            out3 = root / "out3.txt"
+            target3 = root / "target3"
+            with self.assertRaisesRegex(ValueError, "identity does not match"):
+                run_cli(api_found, lambda _: bad_zip, ["--allow-missing"], target3, out3)
+            self.assertFalse(target3.exists())
+
+
+class PublishPrPreviewsContractTests(unittest.TestCase):
+    def test_action_and_workflow_handle_missing_bundle_and_settle_artifact_readback(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        action = yaml.safe_load((root / ".github/actions/publish-pr-previews/action.yml").read_text())
+        workflow = yaml.safe_load((root / ".github/workflows/publish-pr-previews.yml").read_text())
+
+        for key in (
+            "allow-missing-release-bundle",
+            "release-bundle-wait-seconds",
+            "artifact-name",
+            "include-hidden-files",
+        ):
+            self.assertIn(key, action["inputs"])
+        self.assertEqual(action["inputs"]["allow-missing-release-bundle"]["default"], "false")
+        self.assertEqual(action["inputs"]["artifact-name"]["default"], "github-pages")
+        self.assertIn("published", action["outputs"])
+        self.assertIn("artifact-id", action["outputs"])
+
+        steps = action["runs"]["steps"]
+        upload_idx = next(i for i, s in enumerate(steps) if s.get("id") == "upload")
+        self.assertEqual(steps[upload_idx]["if"], "steps.assemble.outputs.published == 'true'")
+        self.assertEqual(steps[upload_idx]["with"]["name"], "${{ inputs.artifact-name }}")
+        readback_steps = [
+            s for s in steps[upload_idx + 1 :] if "actions/download-artifact@" in str(s.get("uses", ""))
+        ]
+        self.assertGreaterEqual(len(readback_steps), 2)
+        for step in readback_steps:
+            self.assertEqual(step["with"]["name"], "${{ inputs.artifact-name }}")
+
+        publish_steps = workflow["jobs"]["publish"]["steps"]
+        assemble_step = next(s for s in publish_steps if s.get("id") == "assemble")
+        self.assertEqual(assemble_step["with"]["allow-missing-release-bundle"], "true")
+        deploy_step = next(s for s in publish_steps if s.get("id") == "deployment")
+        self.assertIn("steps.assemble.outputs.published == 'true'", deploy_step["if"])
 
 
 if __name__ == "__main__":
