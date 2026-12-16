@@ -406,6 +406,7 @@ class BuildManualActionTests(unittest.TestCase):
                 '- [Gallery](gallery.md)\n'
                 '- [Direct report](reports/index.html?view=summary#top)\n'
                 '- [Direct static](static/summary.html)\n'
+                '- ![Index chart](static/charts/plot.svg)\n'
             )
             (ws / 'docs/gallery.md').write_text(
                 '# Gallery\n\n'
@@ -483,6 +484,12 @@ class BuildManualActionTests(unittest.TestCase):
             index_html = (html / 'index.html').read_text()
             self.assertIn('href="docs/reports/index.html?view=summary#top"', index_html)
             self.assertIn('href="docs/static/summary.html"', index_html)
+            self.assertIn('src="docs/static/charts/plot.svg"', index_html)
+
+            search_json = (html / 'search.json').read_text()
+            self.assertNotIn('Raw notes', search_json)
+            self.assertNotIn('Static Summary', search_json)
+            self.assertNotIn('Generated Report', search_json)
 
             for page_name in ('overview.html', 'contracts.html', 'inputs.html'):
                 content = (html / page_name).read_text()

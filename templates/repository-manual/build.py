@@ -61,6 +61,21 @@ RESERVED_STATIC_TOP_LEVEL = frozenset(
         ".nojekyll",
     }
 )
+STATIC_IMAGE_EXTENSIONS = frozenset(
+    {
+        ".avif",
+        ".bmp",
+        ".gif",
+        ".ico",
+        ".jpeg",
+        ".jpg",
+        ".png",
+        ".svg",
+        ".tif",
+        ".tiff",
+        ".webp",
+    }
+)
 
 
 def run(*args: str) -> str:
@@ -186,6 +201,35 @@ def _copy_static_tree(src: Path, html_root: Path, dest_rel: str) -> None:
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(item, target)
+
+
+def _stage_static_images(src: Path, source_root: Path, dest_rel: str) -> None:
+    """Copy non-hidden static image assets into Zensical source_dir so strict image checks pass."""
+    source_resolved = source_root.resolve()
+    dest_root = (source_resolved / dest_rel).resolve()
+    if dest_root == source_resolved or not dest_root.is_relative_to(source_resolved):
+        raise ValueError(f"Static destination escapes Zensical source directory: {dest_rel!r}")
+    for item in sorted(src.rglob("*")):
+        if not item.is_file():
+            continue
+        rel = item.relative_to(src)
+        if any(part.startswith(".") for part in rel.parts):
+            continue
+        if item.suffix.lower() not in STATIC_IMAGE_EXTENSIONS:
+            continue
+        target = dest_root / rel
+        if target.is_symlink() or not target.parent.resolve().is_relative_to(source_resolved):
+            raise ValueError(f"Static image target escapes source directory: {target}")
+        if target.exists():
+            if target.is_dir():
+                raise ValueError(f"Static image collides with source directory: {target}")
+            if target.lstat().st_nlink != 1:
+                raise ValueError(f"Refusing hard link in source directory: {target}")
+            if target.read_bytes() != item.read_bytes():
+                raise ValueError(f"Static image collides with source file: {target}")
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(item, target)
 
 
 def _check_prefix_conflicts(existing: list[str], candidate: str) -> None:
@@ -689,6 +733,8 @@ def build() -> None:
     assets = source / "assets"
     assets.mkdir(parents=True, exist_ok=True)
     (assets / "brand.css").write_bytes(load_brand_css())
+    for src, dest_rel in copy_specs:
+        _stage_static_images(src, source, dest_rel)
 
     mkdocs_yml = (ROOT / "tools/manual/mkdocs.yml").read_text()
     if "\nnav:" in mkdocs_yml:

@@ -203,6 +203,10 @@ without a custom copy step in `Taskfile.yml` or raw HTML links:
   `tools/manual/manual.json`, and `MANUAL_STATIC_DIRS` so relative Markdown links to
   non-Markdown assets inside those directories stay local manual links instead of
   rewriting to GitHub `blob/` URLs, and local `task manual:build` runs match CI output.
+  Place Markdown-embedded images (`![...](...)`) in a repository-local static directory
+  such as `docs/static/` so `build.py` can stage images into Zensical's build source
+  before strict link/image validation; link external `static-dir` outputs copied after
+  `task manual:build` using standard Markdown `[...](...)` links.
 
 ## Compatibility and rollback
 
