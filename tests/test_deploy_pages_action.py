@@ -102,10 +102,10 @@ class DeployPagesActionTests(unittest.TestCase):
             self.assertIn("::warning::", proc.stdout)
             self.assertEqual(log_path.read_text(encoding="utf-8").splitlines(), ["15"])
 
-    def test_publish_pr_previews_keeps_default_while_workflow_uses_attempt_scoped_deploy(self) -> None:
+    def test_publish_pr_previews_and_workflow_use_attempt_scoped_deploy(self) -> None:
         deploy_action = yaml.safe_load(DEPLOY_PAGES_ACTION.read_text(encoding="utf-8"))
         previews_action = yaml.safe_load(PUBLISH_PREVIEWS_ACTION.read_text(encoding="utf-8"))
-        self.assertEqual(previews_action["inputs"]["artifact-name"]["default"], "github-pages")
+        self.assertEqual(previews_action["inputs"]["artifact-name"]["default"], ATTEMPT_SCOPED_DEFAULT)
         self.assertEqual(deploy_action["inputs"]["artifact_name"]["default"], ATTEMPT_SCOPED_DEFAULT)
 
         previews_wf = yaml.safe_load(PUBLISH_PREVIEWS_WORKFLOW.read_text(encoding="utf-8"))

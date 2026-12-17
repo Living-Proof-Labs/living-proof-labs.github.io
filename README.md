@@ -197,15 +197,15 @@ repository too, so changing a helper means a follow-up bump of that pin.
 When `release-workflow` is set, `.github/actions/publish-pr-previews` waits up to
 `release-bundle-wait-seconds` (default `120`) for an active release workflow run
 on the release commit to upload its Pages bundle, and settles same-run readback
-by `artifact-name` before returning. `publish-pr-previews` retains the
-`github-pages` default for `artifact-name` until un-migrated callers leave
-`actions/deploy-pages`; `.github/actions/deploy-pages` defaults `artifact_name`
-to `github-pages-${{ github.run_attempt }}` and settles 15 s before retrying a
-failed `actions/deploy-pages` lookup once. Migrating callers pass the same
-attempt-scoped name (such as `github-pages-${{ github.run_attempt }}`) via
-`artifact-name` to upload and `artifact_name` to deploy, and avoid uploading a
-differently named Pages artifact separately so readback settling covers the
-deployed artifact and reruns never collide. Callers can set
+by `artifact-name` before returning. Both `.github/actions/publish-pr-previews`
+(`artifact-name`) and `.github/actions/deploy-pages` (`artifact_name`) default
+to `github-pages-${{ github.run_attempt }}`, and `.github/actions/deploy-pages`
+settles 15 s before retrying a failed `actions/deploy-pages` lookup once.
+Callers overriding `artifact-name` pass the same attempt-scoped name (such as
+`github-pages-${{ github.run_attempt }}`) via `artifact-name` to upload and
+`artifact_name` to deploy, and avoid uploading a differently named Pages artifact
+separately so readback settling covers the deployed artifact and reruns never
+collide. Callers can set
 `allow-missing-release-bundle: 'true'` so missing or expired release bundles
 leave GitHub Pages unchanged cleanly instead of failing. When enabled, `output-dir`
 is not populated if `steps.<id>.outputs.published != 'true'`, so callers must gate
