@@ -16,7 +16,7 @@ WORKFLOW = Path(__file__).resolve().parents[1] / '.github' / 'workflows' / 'docs
 REVIEW_ARTIFACT = 'root-documentation-review-${{ github.run_attempt }}'
 SHARED_SETUP = (
     'Acquire and verify the reviewed content source',
-    'Build locked documentation environment',
+    'Install locked documentation environment',
 )
 
 
@@ -34,7 +34,7 @@ def step(job, name):
 
 
 def task_verify(job):
-    return next(s['run'] for s in job['steps'] if 'root-docs task verify' in s.get('run', ''))
+    return next(s['run'] for s in job['steps'] if 'task verify' in s.get('run', ''))
 
 
 class VerifyMatchesPullRequestBuild(unittest.TestCase):

@@ -1,8 +1,12 @@
 {
   "name": "Root documentation",
-  "build": {"dockerfile": "../Dockerfile", "context": "..", "target": "development"},
+  "image": "ghcr.io/living-proof-labs/browser-development:1.0.0@sha256:aa708cf799bdf204b32305d888f8880992f13428ea51bdca03fa06126070ccb4",
   "workspaceFolder": "/workspace",
   "workspaceMount": "source=${localWorkspaceFolder},target=/workspace,type=bind",
+  "containerEnv": {
+    "UV_PROJECT_ENVIRONMENT": "/tmp/docs-venv"
+  },
   "postCreateCommand": "task setup",
-  "remoteUser": "root"
+  "remoteUser": "ubuntu",
+  "updateRemoteUserUID": true
 }

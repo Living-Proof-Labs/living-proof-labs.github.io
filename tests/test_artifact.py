@@ -240,7 +240,7 @@ class DeployWorkflow(unittest.TestCase):
                                  "|| needs.version.outputs.semver-version }}",
         })
         self.assertTrue(any('publisher_release_identity.py check-plan' in s.get('run', '') for s in build['steps']))
-        self.assertEqual(sum('root-docs task verify' in s.get('run', '') for s in build['steps']), 1)
+        self.assertEqual(sum('task verify' in s.get('run', '') for s in build['steps']), 1)
         for step in build['steps']:
             for term in ('PUBLISHER_TAG', 'git-tag', 'needs.release', 'check-release'):
                 self.assertNotIn(term, str(step))

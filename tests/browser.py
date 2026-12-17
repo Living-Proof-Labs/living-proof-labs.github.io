@@ -172,7 +172,6 @@ class BrowserTests(unittest.TestCase):
         cls.base = f'http://127.0.0.1:{cls.server.server_port}'
         cls.playwright = sync_playwright().start()
         cls.browser = cls.playwright.chromium.launch(
-            executable_path=os.environ.get('CHROMIUM_PATH', '/usr/bin/chromium'),
             args=['--no-sandbox'], headless=True)
 
     @classmethod

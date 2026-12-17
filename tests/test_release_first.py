@@ -51,8 +51,12 @@ class ReleaseFirstGraph(unittest.TestCase):
         self.assertEqual(verify['env'], {'PUBLISHER_SHA': '${{ github.sha }}',
                                          'PUBLISHER_BUILD': 'development'})
         runs = [step.get('run', '') for step in verify['steps']]
-        self.assertEqual(sum('root-docs task verify' in run for run in runs), 1)
-        docker = next(run for run in runs if 'root-docs task verify' in run)
+        self.assertEqual(sum('task verify' in run for run in runs), 1)
+        docker = next(run for run in runs if 'task verify' in run)
+        self.assertRegex(
+            docker,
+            r'ghcr\.io/living-proof-labs/browser-development:(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)@sha256:[0-9a-f]{64}',
+        )
         self.assertIn('-e PUBLISHER_BUILD', docker)
         self.assertIn('--network none', docker)
         text = json.dumps(verify)
