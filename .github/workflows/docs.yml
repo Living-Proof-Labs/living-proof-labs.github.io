@@ -383,6 +383,11 @@ jobs:
             echo 'current=false' >> "$GITHUB_OUTPUT"
             echo 'Skipped stale source revision.' >> "$GITHUB_STEP_SUMMARY"
           fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.freshness.outputs.current == 'true'
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: steps.freshness.outputs.current == 'true'
         with:
@@ -514,7 +519,7 @@ jobs:
             echo 'Main advanced during artifact readback; refusing to deploy.' >&2
             exit 1
           fi
-      - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+      - uses: ./.github/actions/deploy-pages
         if: steps.freshness.outputs.current == 'true'
         id: deployment
         with:

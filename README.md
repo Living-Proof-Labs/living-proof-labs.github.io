@@ -98,8 +98,8 @@ job has `pages: write` and `id-token: write`. It checks freshness inside the
 publication lock, verifies the publisher commit and that content is at the
 locked, clean `.github` commit, and deploys the successful run's site.
 The deploy job checks out the exact trusted publisher revision only to run its
-artifact validator against its reviewed lock. It never executes upstream content
-or code from the downloaded artifact.
+artifact validator against its reviewed lock and `./.github/actions/deploy-pages`.
+It never executes upstream content or code from the downloaded artifact.
 
 Review artifacts expire after 14 days; the one-day Pages transfer artifact is
 transport, not a public download promise. The live manual remains published.
@@ -153,6 +153,10 @@ through the shared pieces in `.github/`:
   `workflow_run` of that repository's pull-request manual workflow).
 - `.github/actions/publish-pr-previews` assembles a Pages site from a main manual
   plus previews; `.github/actions/resolve-latest-release` names the release to use.
+- `.github/actions/deploy-pages` deploys an uploaded Pages artifact through
+  pinned `actions/deploy-pages`, defaulting `artifact_name` to
+  `github-pages-${{ github.run_attempt }}` and retrying once after a 15 s
+  settle when the initial attempt fails.
 
 Rules the pieces enforce together:
 
@@ -193,15 +197,23 @@ repository too, so changing a helper means a follow-up bump of that pin.
 When `release-workflow` is set, `.github/actions/publish-pr-previews` waits up to
 `release-bundle-wait-seconds` (default `120`) for an active release workflow run
 on the release commit to upload its Pages bundle, and settles same-run readback
-by `artifact-name` (default `github-pages`) before returning. Callers can set
+by `artifact-name` before returning. `publish-pr-previews` retains the
+`github-pages` default for `artifact-name` until un-migrated callers leave
+`actions/deploy-pages`; `.github/actions/deploy-pages` defaults `artifact_name`
+to `github-pages-${{ github.run_attempt }}` and settles 15 s before retrying a
+failed `actions/deploy-pages` lookup once. Migrating callers pass the same
+attempt-scoped name (such as `github-pages-${{ github.run_attempt }}`) via
+`artifact-name` to upload and `artifact_name` to deploy, and avoid uploading a
+differently named Pages artifact separately so readback settling covers the
+deployed artifact and reruns never collide. Callers can set
 `allow-missing-release-bundle: 'true'` so missing or expired release bundles
 leave GitHub Pages unchanged cleanly instead of failing. When enabled, `output-dir`
 is not populated if `steps.<id>.outputs.published != 'true'`, so callers must gate
 every downstream step (post-assembly scripts, custom `actions/upload-pages-artifact`
-calls, and `actions/deploy-pages`) on `steps.<id>.outputs.published == 'true'`, and
-avoid uploading a differently named Pages artifact separately (pass `artifact-name`
-or deploy `github-pages`) so readback settling covers the deployed artifact.
-`.github/workflows/publish-pr-previews.yml` already enables this behavior.
+calls, and `.github/actions/deploy-pages`) on `steps.<id>.outputs.published == 'true'`.
+`.github/workflows/publish-pr-previews.yml` already passes attempt-scoped
+`artifact-name` / `artifact_name`, uses `.github/actions/deploy-pages`, and enables
+`allow-missing-release-bundle`.
 
 ### Static asset passthrough
 

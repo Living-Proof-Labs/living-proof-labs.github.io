@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Deploy GitHub Pages with retry
+description: >-
+  Deploys an uploaded GitHub Pages artifact using pinned actions/deploy-pages,
+  waiting 15 s and retrying once when the initial deployment fails. Defaults
+  artifact_name to github-pages-${{ github.run_attempt }} so reruns do not
+  collide with artifacts from earlier attempts.
+inputs:
+  token:
+    description: GitHub token.
+    required: false
+    default: ${{ github.token }}
+  timeout:
+    description: Time in milliseconds after which to timeout and cancel the deployment.
+    required: false
+    default: '600000'
+  error_count:
+    description: Maximum number of status report errors before cancelling a deployment.
+    required: false
+    default: '10'
+  reporting_interval:
+    description: Initial time in milliseconds between deployment status reports.
+    required: false
+    default: '5000'
+  artifact_name:
+    description: Name of the artifact to deploy.
+    required: false
+    default: github-pages-${{ github.run_attempt }}
+  preview:
+    description: Is this attempting to deploy a pull request as a GitHub Pages preview site.
+    required: false
+    default: 'false'
+outputs:
+  page_url:
+    description: URL to deployed GitHub Pages.
+    value: ${{ steps.deploy_retry.outputs.page_url || steps.deploy.outputs.page_url }}
+runs:
+  using: composite
+  steps:
+    - name: Deploy to GitHub Pages
+      id: deploy
+      continue-on-error: true
+      uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+      with:
+        token: ${{ inputs.token || github.token }}
+        timeout: ${{ inputs.timeout }}
+        error_count: ${{ inputs.error_count }}
+        reporting_interval: ${{ inputs.reporting_interval }}
+        artifact_name: ${{ inputs.artifact_name || format('github-pages-{0}', github.run_attempt) }}
+        preview: ${{ inputs.preview }}
+    - name: Let the artifact listing settle before one retry
+      if: steps.deploy.outcome == 'failure'
+      shell: bash
+      run: |
+        echo '::warning::actions/deploy-pages failed; letting artifact listing settle before retrying once.'
+        sleep 15
+    - name: Retry the Pages deployment once
+      id: deploy_retry
+      if: steps.deploy.outcome == 'failure'
+      uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+      with:
+        token: ${{ inputs.token || github.token }}
+        timeout: ${{ inputs.timeout }}
+        error_count: ${{ inputs.error_count }}
+        reporting_interval: ${{ inputs.reporting_interval }}
+        artifact_name: ${{ inputs.artifact_name || format('github-pages-{0}', github.run_attempt) }}
+        preview: ${{ inputs.preview }}

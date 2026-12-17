@@ -81,7 +81,9 @@ class PostDeployCheckTests(unittest.TestCase):
 
     def test_the_deploy_job_still_ends_at_the_deployment_so_this_job_is_what_checks_it(self):
         deploy = yaml.safe_load(WORKFLOW.read_text())['jobs']['deploy']
-        self.assertTrue(re.match(r'actions/deploy-pages@', deploy['steps'][-1]['uses']))
+        self.assertEqual(deploy['steps'][-1]['uses'], './.github/actions/deploy-pages')
+        action = yaml.safe_load((ROOT / '.github/actions/deploy-pages/action.yml').read_text())
+        self.assertTrue(re.match(r'actions/deploy-pages@', action['runs']['steps'][-1]['uses']))
 
     def test_the_job_also_verifies_workflow_dispatch_delivery_retries(self):
         spec = job()
