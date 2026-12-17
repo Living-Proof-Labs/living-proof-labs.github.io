@@ -46,9 +46,13 @@ inputs:
     required: false
     default: '120'
   artifact-name:
-    description: Name of the uploaded GitHub Pages artifact.
+    description: >-
+      Name of the uploaded GitHub Pages artifact. Migrating callers pass an
+      attempt-scoped name such as github-pages-${{ github.run_attempt }}; the
+      default remains github-pages until un-migrated actions/deploy-pages
+      callers move to .github/actions/deploy-pages.
     required: false
-    default: github-pages-${{ github.run_attempt }}
+    default: github-pages
   include-hidden-files:
     description: Include hidden files such as .nojekyll in the uploaded Pages artifact.
     required: false

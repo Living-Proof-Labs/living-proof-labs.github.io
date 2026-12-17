@@ -92,9 +92,12 @@ jobs:
           release-workflow: ${{ inputs.release-workflow }}
           release-tag: ${{ steps.release.outputs.tag }}
           release-commit: ${{ steps.release.outputs.commit }}
+          artifact-name: github-pages-${{ github.run_attempt }}
           allow-missing-release-bundle: 'true'
           release-bundle-wait-seconds: ${{ inputs.release-bundle-wait-seconds }}
       - name: Deploy to GitHub Pages
         id: deployment
         if: steps.release.outputs.has-release == 'true' && steps.assemble.outputs.published == 'true'
         uses: $/.github/actions/deploy-pages
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}

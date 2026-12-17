@@ -51,13 +51,18 @@ class DeployPagesActionTests(unittest.TestCase):
         self.assertEqual(len(steps), 3)
         first, settle, retry = steps
 
+        expected_with = {
+            "token": "${{ inputs.token || github.token }}",
+            "timeout": "${{ inputs.timeout }}",
+            "error_count": "${{ inputs.error_count }}",
+            "reporting_interval": "${{ inputs.reporting_interval }}",
+            "artifact_name": "${{ inputs.artifact_name || format('github-pages-{0}', github.run_attempt) }}",
+            "preview": "${{ inputs.preview }}",
+        }
         self.assertEqual(first["id"], "deploy")
         self.assertEqual(first["uses"], DEPLOY_PAGES_PIN)
         self.assertIs(first["continue-on-error"], True)
-        self.assertEqual(
-            first["with"],
-            {key: f"${{{{ inputs.{key} }}}}" for key in expected_inputs},
-        )
+        self.assertEqual(first["with"], expected_with)
 
         self.assertEqual(settle["if"], "steps.deploy.outcome == 'failure'")
         self.assertEqual(settle["shell"], "bash")
@@ -97,23 +102,20 @@ class DeployPagesActionTests(unittest.TestCase):
             self.assertIn("::warning::", proc.stdout)
             self.assertEqual(log_path.read_text(encoding="utf-8").splitlines(), ["15"])
 
-    def test_publish_pr_previews_defaults_and_workflow_use_shared_deploy_pages(self) -> None:
+    def test_publish_pr_previews_keeps_default_while_workflow_uses_attempt_scoped_deploy(self) -> None:
         deploy_action = yaml.safe_load(DEPLOY_PAGES_ACTION.read_text(encoding="utf-8"))
         previews_action = yaml.safe_load(PUBLISH_PREVIEWS_ACTION.read_text(encoding="utf-8"))
-        self.assertEqual(
-            previews_action["inputs"]["artifact-name"]["default"],
-            ATTEMPT_SCOPED_DEFAULT,
-        )
-        self.assertEqual(
-            previews_action["inputs"]["artifact-name"]["default"],
-            deploy_action["inputs"]["artifact_name"]["default"],
-        )
+        self.assertEqual(previews_action["inputs"]["artifact-name"]["default"], "github-pages")
+        self.assertEqual(deploy_action["inputs"]["artifact_name"]["default"], ATTEMPT_SCOPED_DEFAULT)
 
         previews_wf = yaml.safe_load(PUBLISH_PREVIEWS_WORKFLOW.read_text(encoding="utf-8"))
         publish_job = previews_wf["jobs"]["publish"]
         steps = publish_job["steps"]
+        assemble_step = next(s for s in steps if s.get("id") == "assemble")
         deploy_step = next(s for s in steps if s.get("id") == "deployment")
+        self.assertEqual(assemble_step["with"]["artifact-name"], ATTEMPT_SCOPED_DEFAULT)
         self.assertEqual(deploy_step["uses"], "$/.github/actions/deploy-pages")
+        self.assertEqual(deploy_step["with"]["artifact_name"], ATTEMPT_SCOPED_DEFAULT)
         self.assertEqual(
             deploy_step["if"],
             "steps.release.outputs.has-release == 'true' && steps.assemble.outputs.published == 'true'",
@@ -143,10 +145,18 @@ class DeployPagesActionTests(unittest.TestCase):
             (s for s in steps if str(s.get("uses", "")).startswith("actions/checkout@")),
             None,
         )
+        download_step = next(
+            (s for s in steps if str(s.get("uses", "")).startswith("actions/download-artifact@")),
+        )
+        publisher_check_step = next(
+            (s for s in steps if "publisher-check" in str(s.get("run", ""))),
+        )
         self.assertIsNotNone(checkout_step, "deploy job must check out repo to run ./.github/actions/deploy-pages")
         self.assertEqual(checkout_step["if"], "steps.freshness.outputs.current == 'true'")
         self.assertEqual(checkout_step["with"]["ref"], "${{ github.sha }}")
         self.assertIs(checkout_step["with"]["persist-credentials"], False)
+        self.assertLess(steps.index(checkout_step), steps.index(download_step))
+        self.assertLess(steps.index(checkout_step), steps.index(publisher_check_step))
         self.assertLess(steps.index(checkout_step), steps.index(deploy_step))
         self.assertFalse(
             any(str(s.get("uses", "")).startswith("actions/deploy-pages@") for s in steps),

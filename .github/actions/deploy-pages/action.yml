@@ -42,11 +42,11 @@ runs:
       continue-on-error: true
       uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
       with:
-        token: ${{ inputs.token }}
+        token: ${{ inputs.token || github.token }}
         timeout: ${{ inputs.timeout }}
         error_count: ${{ inputs.error_count }}
         reporting_interval: ${{ inputs.reporting_interval }}
-        artifact_name: ${{ inputs.artifact_name }}
+        artifact_name: ${{ inputs.artifact_name || format('github-pages-{0}', github.run_attempt) }}
         preview: ${{ inputs.preview }}
     - name: Let the artifact listing settle before one retry
       if: steps.deploy.outcome == 'failure'
@@ -59,9 +59,9 @@ runs:
       if: steps.deploy.outcome == 'failure'
       uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
       with:
-        token: ${{ inputs.token }}
+        token: ${{ inputs.token || github.token }}
         timeout: ${{ inputs.timeout }}
         error_count: ${{ inputs.error_count }}
         reporting_interval: ${{ inputs.reporting_interval }}
-        artifact_name: ${{ inputs.artifact_name }}
+        artifact_name: ${{ inputs.artifact_name || format('github-pages-{0}', github.run_attempt) }}
         preview: ${{ inputs.preview }}

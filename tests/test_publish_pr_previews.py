@@ -874,7 +874,7 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
         ):
             self.assertIn(key, action["inputs"])
         self.assertEqual(action["inputs"]["allow-missing-release-bundle"]["default"], "false")
-        self.assertEqual(action["inputs"]["artifact-name"]["default"], "github-pages-${{ github.run_attempt }}")
+        self.assertEqual(action["inputs"]["artifact-name"]["default"], "github-pages")
         self.assertEqual(action["outputs"]["published"]["value"], "${{ steps.assemble.outputs.published }}")
         self.assertEqual(action["outputs"]["artifact-id"]["value"], "${{ steps.upload.outputs.artifact_id }}")
 
