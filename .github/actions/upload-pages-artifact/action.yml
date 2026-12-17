@@ -30,7 +30,7 @@ outputs:
     value: ${{ steps.upload.outputs.artifact_id }}
   artifact_name:
     description: The attempt-scoped Pages artifact name uploaded by this step.
-    value: ${{ steps.resolve_name.outputs.artifact_name }}
+    value: ${{ steps.verify_upload.outputs.artifact_name }}
 runs:
   using: composite
   steps:
@@ -42,6 +42,12 @@ runs:
       run: |
         set -euo pipefail
         raw="${INPUT_NAME:-}"
+        if [[ "$raw" == *$'\n'* || "$raw" == *$'\r'* ]]; then
+          echo 'Pages artifact name must be a single line.' >&2
+          exit 1
+        fi
+        raw="${raw#"${raw%%[![:blank:]]*}"}"
+        raw="${raw%"${raw##*[![:blank:]]}"}"
         if [[ -z "$raw" ]]; then
           attempt="${GITHUB_RUN_ATTEMPT:-}"
           [[ "$attempt" =~ ^[1-9][0-9]*$ ]] || {
@@ -49,10 +55,6 @@ runs:
             exit 1
           }
           raw="github-pages-${attempt}"
-        fi
-        if [[ "$raw" == *$'\n'* || "$raw" == *$'\r'* ]]; then
-          echo 'Pages artifact name must be a single line.' >&2
-          exit 1
         fi
         printf 'artifact_name=%s\n' "$raw" >> "$GITHUB_OUTPUT"
     - name: Upload GitHub Pages artifact
@@ -64,8 +66,15 @@ runs:
         retention-days: ${{ inputs.retention-days }}
         include-hidden-files: ${{ inputs.include-hidden-files }}
     - name: Require a valid Pages artifact ID
+      id: verify_upload
       shell: bash
       env:
         UPLOADED_ID: ${{ steps.upload.outputs.artifact_id }}
+        RESOLVED_NAME: ${{ steps.resolve_name.outputs.artifact_name }}
       run: |
-        [[ "$UPLOADED_ID" =~ ^[1-9][0-9]*$ ]]
+        set -euo pipefail
+        [[ "$UPLOADED_ID" =~ ^[1-9][0-9]*$ ]] || {
+          echo "Expected positive integer artifact_id from upload step, got '${UPLOADED_ID}'." >&2
+          exit 1
+        }
+        printf 'artifact_name=%s\n' "$RESOLVED_NAME" >> "$GITHUB_OUTPUT"

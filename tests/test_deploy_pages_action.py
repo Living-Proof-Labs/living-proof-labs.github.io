@@ -215,20 +215,33 @@ class DeployPagesActionTests(unittest.TestCase):
         )
         self.assertEqual(
             action["outputs"]["artifact_name"]["value"],
-            "${{ steps.resolve_name.outputs.artifact_name }}",
+            "${{ steps.verify_upload.outputs.artifact_name }}",
         )
 
         steps = action["runs"]["steps"]
         self.assertEqual(len(steps), 3)
         resolve_step, upload_step, check_step = steps
         self.assertEqual(resolve_step["id"], "resolve_name")
+        self.assertEqual(resolve_step["shell"], "bash")
+        self.assertEqual(resolve_step["env"]["INPUT_NAME"], "${{ inputs.name }}")
         self.assertEqual(upload_step["id"], "upload")
         self.assertEqual(upload_step["uses"], UPLOAD_PAGES_PIN)
         self.assertEqual(
-            upload_step["with"]["name"],
+            upload_step["with"],
+            {
+                "name": "${{ steps.resolve_name.outputs.artifact_name }}",
+                "path": "${{ inputs.path }}",
+                "retention-days": "${{ inputs.retention-days }}",
+                "include-hidden-files": "${{ inputs.include-hidden-files }}",
+            },
+        )
+        self.assertEqual(check_step["id"], "verify_upload")
+        self.assertEqual(check_step["shell"], "bash")
+        self.assertEqual(check_step["env"]["UPLOADED_ID"], "${{ steps.upload.outputs.artifact_id }}")
+        self.assertEqual(
+            check_step["env"]["RESOLVED_NAME"],
             "${{ steps.resolve_name.outputs.artifact_name }}",
         )
-        self.assertIn("steps.upload.outputs.artifact_id", check_step["env"]["UPLOADED_ID"])
 
     def test_upload_pages_artifact_shell_steps_validate_name_and_artifact_id(self) -> None:
         action = yaml.safe_load(UPLOAD_PAGES_ACTION.read_text(encoding="utf-8"))
@@ -236,97 +249,94 @@ class DeployPagesActionTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
-            # Explicit/default name preserved
-            out1 = tmp_dir / "out1.txt"
-            out1.write_text("", encoding="utf-8")
+            for label, input_name, attempt, expected in (
+                ("default", "github-pages-1", "1", "artifact_name=github-pages-1\n"),
+                ("trimmed", "  custom-pages\t ", "1", "artifact_name=custom-pages\n"),
+                ("empty_fallback", "", "3", "artifact_name=github-pages-3\n"),
+                ("whitespace_fallback", "  \t ", "4", "artifact_name=github-pages-4\n"),
+            ):
+                with self.subTest(case=label):
+                    out = tmp_dir / f"{label}.txt"
+                    out.write_text("", encoding="utf-8")
+                    proc = subprocess.run(
+                        ["bash", "-c", resolve_step["run"]],
+                        env={
+                            **os.environ,
+                            "GITHUB_OUTPUT": str(out),
+                            "INPUT_NAME": input_name,
+                            "GITHUB_RUN_ATTEMPT": attempt,
+                        },
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                    self.assertEqual(out.read_text(encoding="utf-8"), expected)
+
+            for label, input_name, attempt in (
+                ("empty_attempt", "", ""),
+                ("zero_attempt", "", "0"),
+                ("leading_zero_attempt", "", "01"),
+                ("negative_attempt", "", "-1"),
+                ("non_numeric_attempt", "", "abc"),
+                ("newline", "github-pages-1\nevil=1", "1"),
+                ("carriage_return", "github-pages-1\revil=1", "1"),
+            ):
+                with self.subTest(bad_case=label):
+                    out = tmp_dir / f"bad-{label}.txt"
+                    out.write_text("", encoding="utf-8")
+                    proc = subprocess.run(
+                        ["bash", "-c", resolve_step["run"]],
+                        env={
+                            **os.environ,
+                            "GITHUB_OUTPUT": str(out),
+                            "INPUT_NAME": input_name,
+                            "GITHUB_RUN_ATTEMPT": attempt,
+                        },
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertEqual(out.read_text(encoding="utf-8"), "")
+
+            # Artifact ID guard rejects empty, zero, leading-zero, and non-numeric values without exporting artifact_name
+            for bad_id in ("", "0", "01", "-1", "abc", "12a"):
+                with self.subTest(bad_id=bad_id):
+                    out_chk = tmp_dir / f"chk-bad-{repr(bad_id)}.txt"
+                    out_chk.write_text("", encoding="utf-8")
+                    proc = subprocess.run(
+                        ["bash", "-c", check_step["run"]],
+                        env={
+                            **os.environ,
+                            "GITHUB_OUTPUT": str(out_chk),
+                            "UPLOADED_ID": bad_id,
+                            "RESOLVED_NAME": "github-pages-1",
+                        },
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(proc.returncode, 0, msg=f"accepted invalid artifact ID {bad_id!r}")
+                    self.assertIn("Expected positive integer artifact_id", proc.stderr)
+                    self.assertEqual(out_chk.read_text(encoding="utf-8"), "")
+
+            out_ok = tmp_dir / "chk-ok.txt"
+            out_ok.write_text("", encoding="utf-8")
             proc = subprocess.run(
-                ["bash", "-c", resolve_step["run"]],
+                ["bash", "-c", check_step["run"]],
                 env={
                     **os.environ,
-                    "GITHUB_OUTPUT": str(out1),
-                    "INPUT_NAME": "github-pages-1",
-                    "GITHUB_RUN_ATTEMPT": "1",
+                    "GITHUB_OUTPUT": str(out_ok),
+                    "UPLOADED_ID": "987654",
+                    "RESOLVED_NAME": "github-pages-1",
                 },
                 capture_output=True,
                 text=True,
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-            self.assertEqual(out1.read_text(encoding="utf-8"), "artifact_name=github-pages-1\n")
-
-            # Empty input falls back to GITHUB_RUN_ATTEMPT
-            out2 = tmp_dir / "out2.txt"
-            out2.write_text("", encoding="utf-8")
-            proc = subprocess.run(
-                ["bash", "-c", resolve_step["run"]],
-                env={
-                    **os.environ,
-                    "GITHUB_OUTPUT": str(out2),
-                    "INPUT_NAME": "",
-                    "GITHUB_RUN_ATTEMPT": "3",
-                },
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-            self.assertEqual(out2.read_text(encoding="utf-8"), "artifact_name=github-pages-3\n")
-
-            # Missing GITHUB_RUN_ATTEMPT when INPUT_NAME is empty fails closed
-            out_bad_attempt = tmp_dir / "out-bad-attempt.txt"
-            out_bad_attempt.write_text("", encoding="utf-8")
-            proc = subprocess.run(
-                ["bash", "-c", resolve_step["run"]],
-                env={
-                    **os.environ,
-                    "GITHUB_OUTPUT": str(out_bad_attempt),
-                    "INPUT_NAME": "",
-                    "GITHUB_RUN_ATTEMPT": "",
-                },
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertNotEqual(proc.returncode, 0)
-            self.assertEqual(out_bad_attempt.read_text(encoding="utf-8"), "")
-
-            # Multiline injection fails closed
-            out_nl = tmp_dir / "out-nl.txt"
-            out_nl.write_text("", encoding="utf-8")
-            proc = subprocess.run(
-                ["bash", "-c", resolve_step["run"]],
-                env={
-                    **os.environ,
-                    "GITHUB_OUTPUT": str(out_nl),
-                    "INPUT_NAME": "github-pages-1\nevil=1",
-                    "GITHUB_RUN_ATTEMPT": "1",
-                },
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertNotEqual(proc.returncode, 0)
-            self.assertEqual(out_nl.read_text(encoding="utf-8"), "")
-
-        # Artifact ID guard rejects empty, zero, and non-numeric values
-        for bad_id in ("", "0", "abc", "12a"):
-            proc = subprocess.run(
-                ["bash", "-e", "-o", "pipefail", "-c", check_step["run"]],
-                env={**os.environ, "UPLOADED_ID": bad_id},
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertNotEqual(proc.returncode, 0, msg=f"accepted invalid artifact ID {bad_id!r}")
-
-        proc = subprocess.run(
-            ["bash", "-e", "-o", "pipefail", "-c", check_step["run"]],
-            env={**os.environ, "UPLOADED_ID": "987654"},
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertEqual(out_ok.read_text(encoding="utf-8"), "artifact_name=github-pages-1\n")
 
     def test_split_job_contract_covers_full_and_deploy_only_reruns(self) -> None:
         upload_action = yaml.safe_load(UPLOAD_PAGES_ACTION.read_text(encoding="utf-8"))
@@ -362,15 +372,15 @@ class DeployPagesActionTests(unittest.TestCase):
                 return {"pages-artifact-id": "", "pages-artifact-name": ""}
             ctx = {"github": {"run_attempt": str(attempt)}, "inputs": {}, "steps": {}}
             default_name = eval_template(upload_action["inputs"]["name"]["default"], ctx)
-            resolve_step = upload_action["runs"]["steps"][0]
+            resolve_step, upload_step, check_step = upload_action["runs"]["steps"]
             with tempfile.TemporaryDirectory() as tmp:
-                out_file = Path(tmp) / "out.txt"
-                out_file.write_text("", encoding="utf-8")
+                out_resolve = Path(tmp) / "resolve.txt"
+                out_resolve.write_text("", encoding="utf-8")
                 proc = subprocess.run(
                     ["bash", "-c", resolve_step["run"]],
                     env={
                         **os.environ,
-                        "GITHUB_OUTPUT": str(out_file),
+                        "GITHUB_OUTPUT": str(out_resolve),
                         "INPUT_NAME": eval_template(resolve_step["env"]["INPUT_NAME"], {**ctx, "inputs": {"name": default_name}}),
                         "GITHUB_RUN_ATTEMPT": str(attempt),
                     },
@@ -380,13 +390,32 @@ class DeployPagesActionTests(unittest.TestCase):
                 )
                 self.assertEqual(proc.returncode, 0)
                 resolved_name = dict(
-                    line.split("=", 1) for line in out_file.read_text(encoding="utf-8").splitlines()
+                    line.split("=", 1) for line in out_resolve.read_text(encoding="utf-8").splitlines()
                 )["artifact_name"]
-            ctx["steps"] = {
-                "resolve_name": {"outputs": {"artifact_name": resolved_name}},
-                "upload": {"outputs": {"artifact_id": str(1000 + attempt)}},
-            }
-            uploaded_name = eval_template(upload_action["runs"]["steps"][1]["with"]["name"], ctx)
+                ctx["steps"] = {
+                    "resolve_name": {"outputs": {"artifact_name": resolved_name}},
+                    "upload": {"outputs": {"artifact_id": str(1000 + attempt)}},
+                }
+                uploaded_name = eval_template(upload_step["with"]["name"], ctx)
+                out_verify = Path(tmp) / "verify.txt"
+                out_verify.write_text("", encoding="utf-8")
+                proc_verify = subprocess.run(
+                    ["bash", "-c", check_step["run"]],
+                    env={
+                        **os.environ,
+                        "GITHUB_OUTPUT": str(out_verify),
+                        "UPLOADED_ID": eval_template(check_step["env"]["UPLOADED_ID"], ctx),
+                        "RESOLVED_NAME": eval_template(check_step["env"]["RESOLVED_NAME"], ctx),
+                    },
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertEqual(proc_verify.returncode, 0)
+                verified_name = dict(
+                    line.split("=", 1) for line in out_verify.read_text(encoding="utf-8").splitlines()
+                )["artifact_name"]
+            ctx["steps"]["verify_upload"] = {"outputs": {"artifact_name": verified_name}}
             return {
                 "uploaded_name": uploaded_name,
                 "pages-artifact-id": eval_template(upload_action["outputs"]["artifact_id"]["value"], ctx),
