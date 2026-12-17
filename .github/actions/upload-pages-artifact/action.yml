@@ -1,0 +1,80 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Upload attempt-scoped GitHub Pages artifact
+description: >-
+  Computes an attempt-scoped GitHub Pages artifact name once, uploads the Pages
+  archive via pinned actions/upload-pages-artifact, and exports both
+  artifact_id and artifact_name so separate deploy jobs handle both full and
+  deployment-only reruns without recomputing run_attempt.
+inputs:
+  name:
+    description: >-
+      Name of the Pages artifact to upload. Defaults to
+      github-pages-<github.run_attempt>.
+    required: false
+    default: github-pages-${{ github.run_attempt }}
+  path:
+    description: Path of the directory containing the static assets.
+    required: false
+    default: _site/
+  retention-days:
+    description: Duration after which the artifact expires in days.
+    required: false
+    default: '1'
+  include-hidden-files:
+    description: Include hidden files such as .nojekyll in the uploaded Pages artifact.
+    required: false
+    default: 'false'
+outputs:
+  artifact_id:
+    description: The ID of the uploaded Pages artifact.
+    value: ${{ steps.upload.outputs.artifact_id }}
+  artifact_name:
+    description: The attempt-scoped Pages artifact name uploaded by this step.
+    value: ${{ steps.verify_upload.outputs.artifact_name }}
+runs:
+  using: composite
+  steps:
+    - name: Resolve attempt-scoped Pages artifact name
+      id: resolve_name
+      shell: bash
+      env:
+        INPUT_NAME: ${{ inputs.name }}
+      run: |
+        set -euo pipefail
+        raw="${INPUT_NAME:-}"
+        if [[ "$raw" == *$'\n'* || "$raw" == *$'\r'* ]]; then
+          echo 'Pages artifact name must be a single line.' >&2
+          exit 1
+        fi
+        raw="${raw#"${raw%%[![:blank:]]*}"}"
+        raw="${raw%"${raw##*[![:blank:]]}"}"
+        if [[ -z "$raw" ]]; then
+          attempt="${GITHUB_RUN_ATTEMPT:-}"
+          [[ "$attempt" =~ ^[1-9][0-9]*$ ]] || {
+            echo 'GITHUB_RUN_ATTEMPT must be a positive integer when artifact name is omitted.' >&2
+            exit 1
+          }
+          raw="github-pages-${attempt}"
+        fi
+        printf 'artifact_name=%s\n' "$raw" >> "$GITHUB_OUTPUT"
+    - name: Upload GitHub Pages artifact
+      id: upload
+      uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+      with:
+        name: ${{ steps.resolve_name.outputs.artifact_name }}
+        path: ${{ inputs.path }}
+        retention-days: ${{ inputs.retention-days }}
+        include-hidden-files: ${{ inputs.include-hidden-files }}
+    - name: Require a valid Pages artifact ID
+      id: verify_upload
+      shell: bash
+      env:
+        UPLOADED_ID: ${{ steps.upload.outputs.artifact_id }}
+        RESOLVED_NAME: ${{ steps.resolve_name.outputs.artifact_name }}
+      run: |
+        set -euo pipefail
+        [[ "$UPLOADED_ID" =~ ^[1-9][0-9]*$ ]] || {
+          echo "Expected positive integer artifact_id from upload step, got '${UPLOADED_ID}'." >&2
+          exit 1
+        }
+        printf 'artifact_name=%s\n' "$RESOLVED_NAME" >> "$GITHUB_OUTPUT"
