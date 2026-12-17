@@ -48,7 +48,7 @@ inputs:
   artifact-name:
     description: >-
       Name of the uploaded GitHub Pages artifact. Migrating callers pass an
-      attempt-scoped name such as github-pages-${{ github.run_attempt }}; the
+      attempt-scoped name such as github-pages-<github.run_attempt>; the
       default remains github-pages until un-migrated actions/deploy-pages
       callers move to .github/actions/deploy-pages.
     required: false
