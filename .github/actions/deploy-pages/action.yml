@@ -3,7 +3,7 @@ name: Deploy GitHub Pages with retry
 description: >-
   Deploys an uploaded GitHub Pages artifact using pinned actions/deploy-pages,
   waiting 15 s and retrying once when the initial deployment fails. Defaults
-  artifact_name to github-pages-${{ github.run_attempt }} so reruns do not
+  artifact_name to github-pages-<github.run_attempt> so reruns do not
   collide with artifacts from earlier attempts.
 inputs:
   token:

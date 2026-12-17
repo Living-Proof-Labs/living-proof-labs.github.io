@@ -170,6 +170,26 @@ class DeployPagesActionTests(unittest.TestCase):
                 parsed = yaml.safe_load(path.read_text(encoding="utf-8"))
                 self.assertIsInstance(parsed, dict)
 
+    def test_action_metadata_descriptions_have_no_template_expressions(self) -> None:
+        action_files = sorted(ROOT.glob("action.y*ml")) + sorted(
+            (ROOT / ".github" / "actions").rglob("action.y*ml")
+        )
+        self.assertIn(DEPLOY_PAGES_ACTION, action_files)
+        for path in action_files:
+            manifest = yaml.safe_load(path.read_text(encoding="utf-8"))
+            for field in ("name", "author", "description"):
+                value = manifest.get(field)
+                if isinstance(value, str):
+                    self.assertNotIn("${{", value, f"{path}: {field} must not contain expressions")
+                    self.assertNotIn("}}", value, f"{path}: {field} must not contain expressions")
+            for section in ("inputs", "outputs"):
+                entries = manifest.get(section) or {}
+                for key, meta in entries.items():
+                    if isinstance(meta, dict) and isinstance(meta.get("description"), str):
+                        desc = meta["description"]
+                        self.assertNotIn("${{", desc, f"{path}: {section}.{key}.description")
+                        self.assertNotIn("}}", desc, f"{path}: {section}.{key}.description")
+
 
 if __name__ == "__main__":
     unittest.main()
