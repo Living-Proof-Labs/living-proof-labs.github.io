@@ -36,18 +36,30 @@ still builds.
 
 ## Build and review
 
-Host prerequisites: Docker, Git and Task 3.54.0. The development image supplies
-Python 3.12, uv 0.12.23, Task 3.54.0, Chromium and locked Zensical dependencies.
+Host prerequisites: Docker, Git and Task 3.54.0. The published
+`ghcr.io/living-proof-labs/browser-development:1.0.0` image supplies Python
+3.12, uv 0.13.15, Task 3.54.0, Node 24 and Playwright Chromium; `task setup`
+installs the locked Python packages from `uv.lock` (`zensical` 0.1.6 and
+`playwright` 1.66.0).
 
 ```sh
 task content    # fetch the pinned .github revision into .content (needs network)
-docker build --target development -t root-docs .
+docs_venv=$(mktemp -d)
+docker run --rm --user "$(id -u):$(id -g)" \
+  -e HOME=/tmp -e UV_CACHE_DIR=/tmp/uv-cache -e UV_LINK_MODE=copy \
+  -e UV_PROJECT_ENVIRONMENT=/tmp/docs-venv \
+  -v "$PWD:/workspace" -v "$docs_venv:/tmp/docs-venv" -w /workspace \
+  ghcr.io/living-proof-labs/browser-development:1.0.0 task setup
 docker run --rm --network none --user "$(id -u):$(id -g)" \
-  -v "$PWD:/workspace" root-docs task verify
+  -e HOME=/tmp -e XDG_CACHE_HOME=/tmp/xdg-cache -e XDG_CONFIG_HOME=/tmp/xdg-config \
+  -e UV_PROJECT_ENVIRONMENT=/tmp/docs-venv \
+  -v "$PWD:/workspace" -v "$docs_venv:/tmp/docs-venv:ro" -w /workspace \
+  ghcr.io/living-proof-labs/browser-development:1.0.0 task verify
 ```
 
 This host command is for Linux Docker hosts. The prepared development container
-uses the same Dockerfile; inside it, use `task setup` then `task verify` directly.
+uses the same published image; inside it, use `task setup` then `task verify`
+directly.
 `task build`, `task check` and `task test` can be run separately. No nested Docker
 is needed. To preview unmerged `.github` content, set `CONTENT_DIR` to that
 checkout; the build records it as unpinned and CI refuses to publish it.

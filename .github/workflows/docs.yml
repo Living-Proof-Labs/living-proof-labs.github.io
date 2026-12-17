@@ -57,14 +57,33 @@ jobs:
         run: |
           python3 tools/fetch_content.py
           python3 tools/check_content_pin.py .content
-      - name: Build locked documentation environment
-        run: docker build --target development -t root-docs .
+      - name: Install locked documentation environment
+        run: |
+          mkdir -p "$RUNNER_TEMP/docs-venv"
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e UV_CACHE_DIR=/tmp/uv-cache \
+            -e UV_LINK_MODE=copy \
+            -e UV_PROJECT_ENVIRONMENT=/tmp/docs-venv \
+            -v "$PWD:/workspace" \
+            -v "$RUNNER_TEMP/docs-venv:/tmp/docs-venv" \
+            -w /workspace \
+            ghcr.io/living-proof-labs/browser-development:1.0.0@sha256:aa708cf799bdf204b32305d888f8880992f13428ea51bdca03fa06126070ccb4 \
+            task setup
       - name: Verify this main commit unversioned, without network access
         run: |
           docker run --rm --network none --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e XDG_CACHE_HOME=/tmp/xdg-cache \
+            -e XDG_CONFIG_HOME=/tmp/xdg-config \
+            -e UV_PROJECT_ENVIRONMENT=/tmp/docs-venv \
             -e GITHUB_ACTIONS=true -e GITHUB_RUN_ID -e GITHUB_RUN_ATTEMPT \
             -e PUBLISHER_SHA -e PUBLISHER_BUILD \
-            -v "$PWD:/workspace" root-docs task verify
+            -v "$PWD:/workspace" \
+            -v "$RUNNER_TEMP/docs-venv:/tmp/docs-venv:ro" \
+            -w /workspace \
+            ghcr.io/living-proof-labs/browser-development:1.0.0@sha256:aa708cf799bdf204b32305d888f8880992f13428ea51bdca03fa06126070ccb4 \
+            task verify
   # Pull requests and the workflow_dispatch retry build from `version`. A main push
   # builds only after `release` published v<version> at github.sha, from its outputs.
   build:
@@ -109,8 +128,19 @@ jobs:
         run: |
           python3 tools/fetch_content.py
           python3 tools/check_content_pin.py .content
-      - name: Build locked documentation environment
-        run: docker build --target development -t root-docs .
+      - name: Install locked documentation environment
+        run: |
+          mkdir -p "$RUNNER_TEMP/docs-venv"
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e UV_CACHE_DIR=/tmp/uv-cache \
+            -e UV_LINK_MODE=copy \
+            -e UV_PROJECT_ENVIRONMENT=/tmp/docs-venv \
+            -v "$PWD:/workspace" \
+            -v "$RUNNER_TEMP/docs-venv:/tmp/docs-venv" \
+            -w /workspace \
+            ghcr.io/living-proof-labs/browser-development:1.0.0@sha256:aa708cf799bdf204b32305d888f8880992f13428ea51bdca03fa06126070ccb4 \
+            task setup
       - name: Stage the checkout theme for the example manual
         if: github.event_name == 'pull_request'
         id: example-theme
@@ -125,14 +155,29 @@ jobs:
           cp -R templates/manual/. "$RUNNER_TEMP/theme-example/"
           cmp "$THEME_SOURCE" "$RUNNER_TEMP/theme-example/docs/assets/brand.css"
           docker run --rm --network none --user "$(id -u):$(id -g)" \
-            -v "$RUNNER_TEMP/theme-example:/workspace" root-docs \
+            -e HOME=/tmp \
+            -e XDG_CACHE_HOME=/tmp/xdg-cache \
+            -e XDG_CONFIG_HOME=/tmp/xdg-config \
+            -e PATH=/tmp/docs-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            -v "$RUNNER_TEMP/theme-example:/workspace" \
+            -v "$RUNNER_TEMP/docs-venv:/tmp/docs-venv:ro" \
+            -w /workspace \
+            ghcr.io/living-proof-labs/browser-development:1.0.0@sha256:aa708cf799bdf204b32305d888f8880992f13428ea51bdca03fa06126070ccb4 \
             sh -ec 'zensical build --clean -f mkdocs.yml && python check.py'
       - name: Build and verify candidate without network access
         run: |
           docker run --rm --network none --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e XDG_CACHE_HOME=/tmp/xdg-cache \
+            -e XDG_CONFIG_HOME=/tmp/xdg-config \
+            -e UV_PROJECT_ENVIRONMENT=/tmp/docs-venv \
             -e GITHUB_ACTIONS=true -e GITHUB_RUN_ID -e GITHUB_RUN_ATTEMPT \
             -e PUBLISHER_SHA -e PUBLISHER_VERSION \
-            -v "$PWD:/workspace" root-docs task verify
+            -v "$PWD:/workspace" \
+            -v "$RUNNER_TEMP/docs-venv:/tmp/docs-venv:ro" \
+            -w /workspace \
+            ghcr.io/living-proof-labs/browser-development:1.0.0@sha256:aa708cf799bdf204b32305d888f8880992f13428ea51bdca03fa06126070ccb4 \
+            task verify
       - name: Bind verified site bytes to this publisher revision and run
         id: seal
         run: python3 tools/check_artifact.py seal artifacts

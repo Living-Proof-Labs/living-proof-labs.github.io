@@ -6,7 +6,7 @@
   ],
   "enabledManagers": [
     "github-actions",
-    "dockerfile",
+    "devcontainer",
     "pep621",
     "renovate-config",
     "custom.regex"
@@ -40,6 +40,18 @@
         "\"repository\"\\s*:\\s*\"(?<depName>Living-Proof-Labs/\\.github)\"\\s*,\\s*\"tag\"\\s*:\\s*\"(?<currentValue>v(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*))\"\\s*,\\s*\"commit\"\\s*:\\s*\"(?<currentDigest>[0-9a-f]{40})\""
       ],
       "datasourceTemplate": "github-tags",
+      "versioningTemplate": "semver"
+    },
+    {
+      "customType": "regex",
+      "description": "Track the published browser-development image tag and index digest in docs workflows.",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/docs\\.yml$/"
+      ],
+      "matchStrings": [
+        "(?<depName>ghcr\\.io/living-proof-labs/browser-development):(?<currentValue>(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*))@(?<currentDigest>sha256:[0-9a-f]{64})"
+      ],
+      "datasourceTemplate": "docker",
       "versioningTemplate": "semver"
     }
   ]

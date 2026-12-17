@@ -1,6 +1,0 @@
-.git
-.venv
-.build
-artifacts
-_site
-__pycache__

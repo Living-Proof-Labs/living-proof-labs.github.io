@@ -196,14 +196,56 @@ class GuidelinesPins(unittest.TestCase):
         # opts in. This repo enables regex for content only and does not override
         # the disabled docs-brand package rule.
         config = json.loads((ROOT / "renovate.json").read_text())
-        # Content tracking may use regex without opting into brand updates.
+        # Content and published-image tracking may use regex without opting into brand updates.
+        allowed_patterns = {
+            r"/^content\.lock\.json$/",
+            r"/^\.github/workflows/docs\.yml$/",
+        }
         for manager in config.get("customManagers", []):
-            self.assertEqual(manager.get("managerFilePatterns"),
-                             [r"/^content\.lock\.json$/"])
+            patterns = manager.get("managerFilePatterns") or []
+            self.assertEqual(len(patterns), 1, manager)
+            self.assertIn(patterns[0], allowed_patterns, manager)
+            self.assertNotIn("docs-brand", json.dumps(manager))
         for rule in config.get("packageRules") or []:
             dumped = json.dumps(rule)
             if "docs-brand" in dumped or rule.get("matchDepTypes") == ["docs-brand"]:
                 self.assertIs(rule.get("enabled"), False, rule)
+
+    def test_published_browser_development_image_pins_and_renovate(self) -> None:
+        config = json.loads((ROOT / "renovate.json").read_text())
+        self.assertIn("devcontainer", config.get("enabledManagers", []))
+        self.assertNotIn("dockerfile", config.get("enabledManagers", []))
+        docs_managers = [
+            m for m in config.get("customManagers", [])
+            if m.get("managerFilePatterns") == [r"/^\.github/workflows/docs\.yml$/"]
+        ]
+        self.assertEqual(len(docs_managers), 1)
+        self.assertEqual(docs_managers[0].get("datasourceTemplate"), "docker")
+        docs_yml = (ROOT / ".github/workflows/docs.yml").read_text()
+        devcontainer = json.loads((ROOT / ".devcontainer/devcontainer.json").read_text())
+        pattern = re.sub(r"\(\?<([A-Za-z_][A-Za-z0-9_]*)>", r"(?P<\1>", docs_managers[0]["matchStrings"][0])
+        matches = list(re.finditer(pattern, docs_yml))
+        self.assertEqual(len(matches), 5)
+        pins = {
+            f"{m.group('depName')}:{m.group('currentValue')}@{m.group('currentDigest')}"
+            for m in matches
+        }
+        self.assertEqual(len(pins), 1)
+        pinned_image = next(iter(pins))
+        self.assertTrue(pinned_image.startswith("ghcr.io/living-proof-labs/browser-development:"))
+        self.assertEqual(devcontainer.get("image"), pinned_image)
+        version_tag = f"ghcr.io/living-proof-labs/browser-development:{matches[0].group('currentValue')}"
+        for doc_rel in ("README.md", "brand/docs/README.md"):
+            doc_text = (ROOT / doc_rel).read_text()
+            self.assertIn(version_tag, doc_text)
+            self.assertNotIn("@sha256:", doc_text)
+        self.assertNotIn("CHROMIUM_PATH", docs_yml)
+        self.assertNotIn("CHROMIUM_PATH", (ROOT / "templates/manual/check.py").read_text())
+        self.assertNotIn("CHROMIUM_PATH", (ROOT / "tests/browser.py").read_text())
+        self.assertNotIn("CHROMIUM_PATH", (ROOT / "tests/test_published_manuals.py").read_text())
+        self.assertNotIn("docker build", docs_yml)
+        self.assertFalse((ROOT / "Dockerfile").exists())
+        self.assertFalse((ROOT / ".dockerignore").exists())
 
     @unittest.skipUnless(os.environ.get("LIVINGPROOF_NETWORK"), "set LIVINGPROOF_NETWORK=1")
     def test_pinned_preset_keeps_docs_brand_disabled_by_default(self) -> None:

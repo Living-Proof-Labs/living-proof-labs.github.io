@@ -63,9 +63,7 @@ class PublishedManuals(unittest.TestCase):
     def setUpClass(cls):
         playwright = sync_playwright().start()
         cls.addClassCleanup(playwright.stop)
-        browser = playwright.chromium.launch(
-            executable_path=os.environ.get('CHROMIUM_PATH', '/usr/bin/chromium'),
-            args=['--no-sandbox'])
+        browser = playwright.chromium.launch(args=['--no-sandbox'])
         cls.addClassCleanup(browser.close)
         cls.page = browser.new_page()
 
