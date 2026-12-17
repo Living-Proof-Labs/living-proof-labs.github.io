@@ -153,6 +153,10 @@ through the shared pieces in `.github/`:
   `workflow_run` of that repository's pull-request manual workflow).
 - `.github/actions/publish-pr-previews` assembles a Pages site from a main manual
   plus previews; `.github/actions/resolve-latest-release` names the release to use.
+- `.github/actions/upload-pages-artifact` resolves an attempt-scoped artifact
+  name once, uploads via pinned `actions/upload-pages-artifact`, and exports
+  both `artifact_id` and `artifact_name` for callers that upload in one job and
+  deploy in another.
 - `.github/actions/deploy-pages` deploys an uploaded Pages artifact through
   pinned `actions/deploy-pages`, defaulting `artifact_name` to
   `github-pages-${{ github.run_attempt }}` and retrying once after a 15 s
@@ -214,6 +218,25 @@ calls, and `.github/actions/deploy-pages`) on `steps.<id>.outputs.published == '
 `.github/workflows/publish-pr-previews.yml` already passes attempt-scoped
 `artifact-name` / `artifact_name`, uses `.github/actions/deploy-pages`, and enables
 `allow-missing-release-bundle`.
+
+When a workflow builds and uploads a Pages artifact in a producer job and
+deploys it in a separate downstream job, never recompute
+`github-pages-${{ github.run_attempt }}` in the deploy job. On a deployment-only
+rerun (`Re-run failed jobs`), GitHub Actions preserves the successful producer's
+job outputs while incrementing `github.run_attempt` in the retried deploy job,
+so recomputing the name there fails to find the attempt-1 upload. Instead, upload
+with `.github/actions/upload-pages-artifact` in the producer job, export both
+`artifact_id` and `artifact_name` as job outputs, gate the deploy job on both
+non-empty outputs, and pass `artifact_name: ${{ needs.<producer>.outputs.<artifact-name> }}`
+to `.github/actions/deploy-pages`:
+
+- **Full rerun (`Re-run all jobs`):** the producer runs under the new
+  `github.run_attempt`, uploads a distinct attempt-scoped archive, and exports
+  the new name and ID to deploy.
+- **Deployment-only rerun (`Re-run failed jobs`):** the skipped producer keeps
+  its prior attempt's `artifact_name` and `artifact_id` outputs, and
+  `.github/actions/deploy-pages` forwards that exact name to both its initial
+  deploy step and its 15 s retry.
 
 ### Static asset passthrough
 

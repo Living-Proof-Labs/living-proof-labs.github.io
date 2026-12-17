@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -13,11 +14,13 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 DEPLOY_PAGES_ACTION = ROOT / ".github" / "actions" / "deploy-pages" / "action.yml"
+UPLOAD_PAGES_ACTION = ROOT / ".github" / "actions" / "upload-pages-artifact" / "action.yml"
 PUBLISH_PREVIEWS_ACTION = ROOT / ".github" / "actions" / "publish-pr-previews" / "action.yml"
 PUBLISH_PREVIEWS_WORKFLOW = ROOT / ".github" / "workflows" / "publish-pr-previews.yml"
 DOCS_WORKFLOW = ROOT / ".github" / "workflows" / "docs.yml"
 
 DEPLOY_PAGES_PIN = "actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346"
+UPLOAD_PAGES_PIN = "actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9"
 ATTEMPT_SCOPED_DEFAULT = "github-pages-${{ github.run_attempt }}"
 
 
@@ -175,6 +178,7 @@ class DeployPagesActionTests(unittest.TestCase):
             (ROOT / ".github" / "actions").rglob("action.y*ml")
         )
         self.assertIn(DEPLOY_PAGES_ACTION, action_files)
+        self.assertIn(UPLOAD_PAGES_ACTION, action_files)
         for path in action_files:
             manifest = yaml.safe_load(path.read_text(encoding="utf-8"))
             for field in ("name", "author", "description"):
@@ -189,6 +193,267 @@ class DeployPagesActionTests(unittest.TestCase):
                         desc = meta["description"]
                         self.assertNotIn("${{", desc, f"{path}: {section}.{key}.description")
                         self.assertNotIn("}}", desc, f"{path}: {section}.{key}.description")
+
+    def test_upload_pages_artifact_action_exports_attempt_scoped_name_and_id(self) -> None:
+        self.assertTrue(UPLOAD_PAGES_ACTION.is_file())
+        raw_text = UPLOAD_PAGES_ACTION.read_text(encoding="utf-8")
+        self.assertIn(f"{UPLOAD_PAGES_PIN} # v5.0.0", raw_text)
+        action = yaml.safe_load(raw_text)
+        self.assertEqual(action["runs"]["using"], "composite")
+        self.assertEqual(
+            set(action["inputs"]),
+            {"name", "path", "retention-days", "include-hidden-files"},
+        )
+        self.assertEqual(action["inputs"]["name"]["default"], ATTEMPT_SCOPED_DEFAULT)
+        self.assertEqual(
+            set(action["outputs"]),
+            {"artifact_id", "artifact_name"},
+        )
+        self.assertEqual(
+            action["outputs"]["artifact_id"]["value"],
+            "${{ steps.upload.outputs.artifact_id }}",
+        )
+        self.assertEqual(
+            action["outputs"]["artifact_name"]["value"],
+            "${{ steps.resolve_name.outputs.artifact_name }}",
+        )
+
+        steps = action["runs"]["steps"]
+        self.assertEqual(len(steps), 3)
+        resolve_step, upload_step, check_step = steps
+        self.assertEqual(resolve_step["id"], "resolve_name")
+        self.assertEqual(upload_step["id"], "upload")
+        self.assertEqual(upload_step["uses"], UPLOAD_PAGES_PIN)
+        self.assertEqual(
+            upload_step["with"]["name"],
+            "${{ steps.resolve_name.outputs.artifact_name }}",
+        )
+        self.assertIn("steps.upload.outputs.artifact_id", check_step["env"]["UPLOADED_ID"])
+
+    def test_upload_pages_artifact_shell_steps_validate_name_and_artifact_id(self) -> None:
+        action = yaml.safe_load(UPLOAD_PAGES_ACTION.read_text(encoding="utf-8"))
+        resolve_step, _, check_step = action["runs"]["steps"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            # Explicit/default name preserved
+            out1 = tmp_dir / "out1.txt"
+            out1.write_text("", encoding="utf-8")
+            proc = subprocess.run(
+                ["bash", "-c", resolve_step["run"]],
+                env={
+                    **os.environ,
+                    "GITHUB_OUTPUT": str(out1),
+                    "INPUT_NAME": "github-pages-1",
+                    "GITHUB_RUN_ATTEMPT": "1",
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertEqual(out1.read_text(encoding="utf-8"), "artifact_name=github-pages-1\n")
+
+            # Empty input falls back to GITHUB_RUN_ATTEMPT
+            out2 = tmp_dir / "out2.txt"
+            out2.write_text("", encoding="utf-8")
+            proc = subprocess.run(
+                ["bash", "-c", resolve_step["run"]],
+                env={
+                    **os.environ,
+                    "GITHUB_OUTPUT": str(out2),
+                    "INPUT_NAME": "",
+                    "GITHUB_RUN_ATTEMPT": "3",
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertEqual(out2.read_text(encoding="utf-8"), "artifact_name=github-pages-3\n")
+
+            # Missing GITHUB_RUN_ATTEMPT when INPUT_NAME is empty fails closed
+            out_bad_attempt = tmp_dir / "out-bad-attempt.txt"
+            out_bad_attempt.write_text("", encoding="utf-8")
+            proc = subprocess.run(
+                ["bash", "-c", resolve_step["run"]],
+                env={
+                    **os.environ,
+                    "GITHUB_OUTPUT": str(out_bad_attempt),
+                    "INPUT_NAME": "",
+                    "GITHUB_RUN_ATTEMPT": "",
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(out_bad_attempt.read_text(encoding="utf-8"), "")
+
+            # Multiline injection fails closed
+            out_nl = tmp_dir / "out-nl.txt"
+            out_nl.write_text("", encoding="utf-8")
+            proc = subprocess.run(
+                ["bash", "-c", resolve_step["run"]],
+                env={
+                    **os.environ,
+                    "GITHUB_OUTPUT": str(out_nl),
+                    "INPUT_NAME": "github-pages-1\nevil=1",
+                    "GITHUB_RUN_ATTEMPT": "1",
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(out_nl.read_text(encoding="utf-8"), "")
+
+        # Artifact ID guard rejects empty, zero, and non-numeric values
+        for bad_id in ("", "0", "abc", "12a"):
+            proc = subprocess.run(
+                ["bash", "-e", "-o", "pipefail", "-c", check_step["run"]],
+                env={**os.environ, "UPLOADED_ID": bad_id},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0, msg=f"accepted invalid artifact ID {bad_id!r}")
+
+        proc = subprocess.run(
+            ["bash", "-e", "-o", "pipefail", "-c", check_step["run"]],
+            env={**os.environ, "UPLOADED_ID": "987654"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+    def test_split_job_contract_covers_full_and_deploy_only_reruns(self) -> None:
+        upload_action = yaml.safe_load(UPLOAD_PAGES_ACTION.read_text(encoding="utf-8"))
+        deploy_action = yaml.safe_load(DEPLOY_PAGES_ACTION.read_text(encoding="utf-8"))
+
+        def eval_expr(expr: str, ctx: dict) -> str:
+            expr = expr.strip()
+            if "||" in expr:
+                for part in expr.split("||"):
+                    val = eval_expr(part, ctx)
+                    if val:
+                        return val
+                return ""
+            m_fmt = re.fullmatch(r"format\('([^']+)'\s*,\s*([^)]+)\)", expr)
+            if m_fmt:
+                return m_fmt.group(1).format(eval_expr(m_fmt.group(2), ctx))
+            if expr.startswith("'") and expr.endswith("'"):
+                return expr[1:-1]
+            cur: object = ctx
+            for key in expr.split("."):
+                cur = cur.get(key, "") if isinstance(cur, dict) else ""
+            return "" if cur is None else str(cur)
+
+        def eval_template(template: str, ctx: dict) -> str:
+            return re.sub(
+                r"\$\{\{\s*(.*?)\s*\}\}",
+                lambda m: eval_expr(m.group(1), ctx),
+                template,
+            )
+
+        def run_producer(attempt: int, upload_enabled: bool = True) -> dict[str, str]:
+            if not upload_enabled:
+                return {"pages-artifact-id": "", "pages-artifact-name": ""}
+            ctx = {"github": {"run_attempt": str(attempt)}, "inputs": {}, "steps": {}}
+            default_name = eval_template(upload_action["inputs"]["name"]["default"], ctx)
+            resolve_step = upload_action["runs"]["steps"][0]
+            with tempfile.TemporaryDirectory() as tmp:
+                out_file = Path(tmp) / "out.txt"
+                out_file.write_text("", encoding="utf-8")
+                proc = subprocess.run(
+                    ["bash", "-c", resolve_step["run"]],
+                    env={
+                        **os.environ,
+                        "GITHUB_OUTPUT": str(out_file),
+                        "INPUT_NAME": eval_template(resolve_step["env"]["INPUT_NAME"], {**ctx, "inputs": {"name": default_name}}),
+                        "GITHUB_RUN_ATTEMPT": str(attempt),
+                    },
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertEqual(proc.returncode, 0)
+                resolved_name = dict(
+                    line.split("=", 1) for line in out_file.read_text(encoding="utf-8").splitlines()
+                )["artifact_name"]
+            ctx["steps"] = {
+                "resolve_name": {"outputs": {"artifact_name": resolved_name}},
+                "upload": {"outputs": {"artifact_id": str(1000 + attempt)}},
+            }
+            uploaded_name = eval_template(upload_action["runs"]["steps"][1]["with"]["name"], ctx)
+            return {
+                "uploaded_name": uploaded_name,
+                "pages-artifact-id": eval_template(upload_action["outputs"]["artifact_id"]["value"], ctx),
+                "pages-artifact-name": eval_template(upload_action["outputs"]["artifact_name"]["value"], ctx),
+            }
+
+        def run_deploy(attempt: int, producer_outputs: dict[str, str], *, pass_producer_name: bool = True) -> tuple[bool, list[str]]:
+            if not (producer_outputs["pages-artifact-id"] and producer_outputs["pages-artifact-name"]):
+                return False, []
+            ctx_job = {
+                "github": {"run_attempt": str(attempt)},
+                "needs": {"producer": {"outputs": producer_outputs}},
+            }
+            if pass_producer_name:
+                passed_name = eval_template("${{ needs.producer.outputs.pages-artifact-name }}", ctx_job)
+            else:
+                passed_name = eval_template(deploy_action["inputs"]["artifact_name"]["default"], ctx_job)
+            ctx_action = {
+                "github": {"run_attempt": str(attempt)},
+                "inputs": {"artifact_name": passed_name},
+            }
+            first, _, retry = deploy_action["runs"]["steps"]
+            return True, [
+                eval_template(first["with"]["artifact_name"], ctx_action),
+                eval_template(retry["with"]["artifact_name"], ctx_action),
+            ]
+
+        # 1. Initial attempt (attempt 1)
+        attempt1 = run_producer(1)
+        self.assertEqual(attempt1["uploaded_name"], "github-pages-1")
+        self.assertEqual(attempt1["pages-artifact-name"], "github-pages-1")
+        ran, deployed_names = run_deploy(1, attempt1)
+        self.assertTrue(ran)
+        self.assertEqual(deployed_names, ["github-pages-1", "github-pages-1"])
+
+        # 2. Full rerun (Re-run all jobs at attempt 2): producer uploads a fresh artifact name
+        attempt2_full = run_producer(2)
+        self.assertEqual(attempt2_full["uploaded_name"], "github-pages-2")
+        self.assertNotEqual(attempt2_full["uploaded_name"], attempt1["uploaded_name"])
+        ran, deployed_names = run_deploy(2, attempt2_full)
+        self.assertTrue(ran)
+        self.assertEqual(deployed_names, ["github-pages-2", "github-pages-2"])
+
+        # 3. Deploy-only rerun (Re-run failed jobs at attempt 2): producer outputs stay at attempt 1
+        ran, deployed_names = run_deploy(2, attempt1, pass_producer_name=True)
+        self.assertTrue(ran)
+        self.assertEqual(
+            deployed_names,
+            [attempt1["uploaded_name"], attempt1["uploaded_name"]],
+        )
+
+        # Contrast: recomputing run_attempt in deploy breaks deploy-only reruns
+        _, broken_names = run_deploy(2, attempt1, pass_producer_name=False)
+        self.assertEqual(broken_names, ["github-pages-2", "github-pages-2"])
+        self.assertNotEqual(broken_names[0], attempt1["uploaded_name"])
+
+        # 4. Skipped upload (for example, PR run without publish-pages) skips deploy cleanly
+        skipped = run_producer(1, upload_enabled=False)
+        ran, deployed_names = run_deploy(1, skipped)
+        self.assertFalse(ran)
+        self.assertEqual(deployed_names, [])
+
+    def test_readme_documents_split_job_upload_and_deploy_rerun_contract(self) -> None:
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn(".github/actions/upload-pages-artifact", readme)
+        self.assertIn("Full rerun", readme)
+        self.assertIn("Deployment-only rerun", readme)
 
 
 if __name__ == "__main__":
