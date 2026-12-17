@@ -329,7 +329,11 @@ class DeployWorkflow(unittest.TestCase):
             self.assertNotIn('continue-on-error', retry)
             self.assertEqual(retry['if'], f"{fresh} && steps.pages-{route}-first.outcome == 'failure'")
             self.assertEqual(first['uses'], retry['uses'])
-            self.assertEqual(first['uses'], steps[1]['uses'])
+            review_download = next(
+                step for step in steps
+                if step.get('with', {}).get('name') == 'root-documentation-review-${{ github.run_attempt }}'
+            )
+            self.assertEqual(first['uses'], review_download['uses'])
             for step in (first, retry):
                 self.assertEqual(set(step['with']), {selector, 'path'})
                 self.assertEqual(step['with'][selector], selected)

@@ -7,7 +7,7 @@ description: >-
   The main directory must come from a release; this action never builds main.
   Call it only inside the repository's single Pages deployment lock
   (concurrency group repository-manual-pages) and deploy the result with
-  actions/deploy-pages in the same job.
+  the shared deploy-pages action in the same job.
 inputs:
   main-dir:
     description: Path to the release manual HTML directory to publish as main.
@@ -48,7 +48,7 @@ inputs:
   artifact-name:
     description: Name of the uploaded GitHub Pages artifact.
     required: false
-    default: github-pages
+    default: github-pages-${{ github.run_attempt }}
   include-hidden-files:
     description: Include hidden files such as .nojekyll in the uploaded Pages artifact.
     required: false

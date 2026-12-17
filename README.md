@@ -153,6 +153,10 @@ through the shared pieces in `.github/`:
   `workflow_run` of that repository's pull-request manual workflow).
 - `.github/actions/publish-pr-previews` assembles a Pages site from a main manual
   plus previews; `.github/actions/resolve-latest-release` names the release to use.
+- `.github/actions/deploy-pages` deploys an uploaded Pages artifact through
+  pinned `actions/deploy-pages`, defaulting `artifact_name` to
+  `github-pages-${{ github.run_attempt }}` and retrying once after a 15 s
+  settle when the initial attempt fails.
 
 Rules the pieces enforce together:
 
@@ -193,14 +197,15 @@ repository too, so changing a helper means a follow-up bump of that pin.
 When `release-workflow` is set, `.github/actions/publish-pr-previews` waits up to
 `release-bundle-wait-seconds` (default `120`) for an active release workflow run
 on the release commit to upload its Pages bundle, and settles same-run readback
-by `artifact-name` (default `github-pages`) before returning. Callers can set
-`allow-missing-release-bundle: 'true'` so missing or expired release bundles
+by `artifact-name` (default `github-pages-${{ github.run_attempt }}`) before returning.
+Callers can set `allow-missing-release-bundle: 'true'` so missing or expired release bundles
 leave GitHub Pages unchanged cleanly instead of failing. When enabled, `output-dir`
 is not populated if `steps.<id>.outputs.published != 'true'`, so callers must gate
 every downstream step (post-assembly scripts, custom `actions/upload-pages-artifact`
-calls, and `actions/deploy-pages`) on `steps.<id>.outputs.published == 'true'`, and
-avoid uploading a differently named Pages artifact separately (pass `artifact-name`
-or deploy `github-pages`) so readback settling covers the deployed artifact.
+calls, and `.github/actions/deploy-pages`) on `steps.<id>.outputs.published == 'true'`,
+and avoid uploading a differently named Pages artifact separately (pass `artifact-name`
+to both upload and deploy, or rely on the shared `github-pages-${{ github.run_attempt }}`
+default) so readback settling covers the deployed artifact and reruns never collide.
 `.github/workflows/publish-pr-previews.yml` already enables this behavior.
 
 ### Static asset passthrough

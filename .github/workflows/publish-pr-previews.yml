@@ -97,4 +97,4 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         if: steps.release.outputs.has-release == 'true' && steps.assemble.outputs.published == 'true'
-        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        uses: $/.github/actions/deploy-pages
