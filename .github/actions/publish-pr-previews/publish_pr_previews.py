@@ -367,7 +367,9 @@ def restore_release(
     # Do not filter status=success: when the release deploy job is queued behind
     # this preview job on repository-manual-pages, the release workflow stays
     # in_progress even after build-manual has uploaded its verified artifact.
-    filters = urllib.parse.urlencode({"branch": branch, "head_sha": commit, "event": "push"})
+    # Do not filter event=push: callers such as livingproof-sim-gazebo trigger
+    # their release workflow via workflow_run after main verification passes.
+    filters = urllib.parse.urlencode({"branch": branch, "head_sha": commit})
     start = monotonic_fn()
     deadline = start + wait_seconds
 
@@ -379,7 +381,7 @@ def restore_release(
             if (
                 run.get("head_sha") == commit
                 and run.get("head_branch") == branch
-                and run.get("event") == "push"
+                and run.get("event") in {"push", "workflow_run"}
                 and (run.get("head_repository") or {}).get("full_name") == repo
             )
         ]

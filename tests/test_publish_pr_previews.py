@@ -859,6 +859,43 @@ class ReleaseBundleRestoreTests(unittest.TestCase):
                 run_cli(api_found, lambda _: bad_zip, ["--allow-missing"], target3, out3)
             self.assertFalse(target3.exists())
 
+    def test_restores_from_workflow_run_release_workflow(self) -> None:
+        artifact_name = f"github-pages-v1.8.0-{SHA_A}-17-1"
+        bundle_zip = self._release_bundle_zip()
+        run_queries: list[str] = []
+
+        def api(url: str) -> dict:
+            if "/workflows/release.yml/runs?" in url:
+                run_queries.append(url)
+                parsed = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+                self.assertEqual(parsed.get("branch"), ["main"])
+                self.assertEqual(parsed.get("head_sha"), [SHA_A])
+                self.assertNotIn("event", parsed)
+                return {
+                    "workflow_runs": [
+                        {
+                            "id": 17,
+                            "run_attempt": 1,
+                            "head_sha": SHA_A,
+                            "head_branch": "main",
+                            "event": "workflow_run",
+                            "status": "completed",
+                            "conclusion": "success",
+                            "head_repository": {"full_name": REPO},
+                        }
+                    ]
+                }
+            return {"artifacts": [{"id": 3, "name": artifact_name, "expired": False}]}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "release"
+            publish_pr_previews.restore_release(
+                repo=REPO, workflow="release.yml", branch="main", tag="v1.8.0",
+                commit=SHA_A, target=target, get_json=api, get_bytes=lambda _: bundle_zip,
+            )
+            self.assertTrue((target / "index.html").is_file())
+            self.assertEqual(len(run_queries), 1)
+
 
 class PublishPrPreviewsContractTests(unittest.TestCase):
     def test_action_and_workflow_handle_missing_bundle_and_settle_artifact_readback(self) -> None:
