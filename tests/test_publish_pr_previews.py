@@ -1772,7 +1772,7 @@ class DefaultBranchOverlayTests(unittest.TestCase):
             )
             self.assertEqual((out / "scenarios" / "index.html").read_bytes(), b"latest valid")
 
-        # Tie-break same run ID on higher run_attempt.
+        # Tie-break same run ID on higher run_attempt and deduplicate artifact lookups.
         api_attempt = FakeGitHub()
         api_attempt.runs.extend([
             {
@@ -1788,14 +1788,151 @@ class DefaultBranchOverlayTests(unittest.TestCase):
         ])
         api_attempt.artifacts[70] = [
             {
+                "id": 10, "name": "other-artifact", "expired": False,
+                "archive_download_url": "https://artifact.example/wrong.zip",
+            },
+            {
+                "id": 11, "name": "pr-preview-reports", "expired": False,
+                "archive_download_url": "http://artifact.example/insecure.zip",
+            },
+            {
                 "id": 12, "name": "pr-preview-reports", "expired": False,
                 "archive_download_url": "https://artifact.example/main-attempt.zip",
-            }
+            },
+            {
+                "id": 13, "name": "pr-preview-reports", "expired": False,
+                "archive_download_url": "file:///etc/passwd",
+            },
         ]
-        found = publish_pr_previews.find_default_branch_overlay_artifact_url(
+        found_pair = publish_pr_previews._find_default_branch_overlay_run_and_url(
             api_attempt.get_json, REPO, "scenarios.yml", "pr-preview-reports", "main"
         )
-        self.assertEqual(found, "https://artifact.example/main-attempt.zip")
+        assert found_pair is not None
+        self.assertEqual(found_pair[0]["run_attempt"], 2)
+        self.assertEqual(found_pair[1], "https://artifact.example/main-attempt.zip")
+
+        # Deduplicate repeated run IDs when no unexpired artifact exists.
+        api_empty = FakeGitHub()
+        api_empty.runs.extend([
+            {
+                "id": 71, "run_attempt": 1, "head_sha": SHA_A, "head_branch": "main",
+                "event": "workflow_dispatch", "conclusion": "success",
+                "head_repository": {"full_name": REPO}, "_workflow": "scenarios.yml",
+            },
+            {
+                "id": 71, "run_attempt": 2, "head_sha": SHA_A, "head_branch": "main",
+                "event": "workflow_dispatch", "conclusion": "success",
+                "head_repository": {"full_name": REPO}, "_workflow": "scenarios.yml",
+            },
+        ])
+        api_empty.artifacts[71] = []
+        self.assertIsNone(
+            publish_pr_previews.find_default_branch_overlay_artifact_url(
+                api_empty.get_json, REPO, "scenarios.yml", "pr-preview-reports", "main"
+            )
+        )
+        artifact_reqs = [u for u in api_empty.requests if "/runs/71/artifacts" in u]
+        self.assertEqual(len(artifact_reqs), 1)
+
+        # Lazy pagination stops on page 1 when a valid artifact is already found.
+        pages_requested: list[int] = []
+
+        def lazy_api(url: str):
+            parsed = urllib.parse.urlparse(url)
+            q = urllib.parse.parse_qs(parsed.query)
+            if "/workflows/scenarios.yml/runs" in parsed.path:
+                page = int(q["page"][0])
+                pages_requested.append(page)
+                return {
+                    "workflow_runs": [
+                        {
+                            "id": 1000 - i, "run_attempt": 1, "head_sha": SHA_B,
+                            "head_branch": "main", "event": "workflow_dispatch",
+                            "conclusion": "success", "head_repository": {"full_name": REPO},
+                        }
+                        for i in range(publish_pr_previews.PAGE_SIZE)
+                    ]
+                }
+            return {
+                "artifacts": [
+                    {
+                        "id": 500, "name": "pr-preview-reports", "expired": False,
+                        "archive_download_url": "https://artifact.example/page1.zip",
+                    }
+                ]
+            }
+
+        self.assertEqual(
+            publish_pr_previews.find_default_branch_overlay_artifact_url(
+                lazy_api, REPO, "scenarios.yml", "pr-preview-reports", "main"
+            ),
+            "https://artifact.example/page1.zip",
+        )
+        self.assertEqual(pages_requested, [1])
+
+        # Exceeding MAX_PAGES degrades to None instead of raising RuntimeError.
+        def endless_untrusted(url: str):
+            return {
+                "workflow_runs": [
+                    {
+                        "id": 1, "run_attempt": 1, "head_sha": SHA_B,
+                        "head_branch": "other", "event": "workflow_dispatch",
+                        "conclusion": "success", "head_repository": {"full_name": REPO},
+                    }
+                ]
+                * publish_pr_previews.PAGE_SIZE
+            }
+
+        self.assertIsNone(
+            publish_pr_previews.find_default_branch_overlay_artifact_url(
+                endless_untrusted, REPO, "scenarios.yml", "pr-preview-reports", "main"
+            )
+        )
+
+    def test_default_branch_overlay_multi_artifact_pagination_and_slash_branch(self) -> None:
+        api = FakeGitHub()
+        api.filter_artifact_name = False
+        api.runs.append(
+            {
+                "id": 80, "run_attempt": 1, "head_sha": SHA_B, "head_branch": "release/main",
+                "event": "workflow_dispatch", "conclusion": "success",
+                "head_repository": {"full_name": REPO}, "_workflow": "scenarios.yml",
+            }
+        )
+        items = [
+            {
+                "id": idx, "name": "other", "expired": False,
+                "archive_download_url": "https://artifact.example/wrong.zip",
+            }
+            for idx in range(1, 102)
+        ]
+        items.extend([
+            {
+                "id": 200, "name": "pr-preview-reports", "expired": False,
+                "archive_download_url": "https://artifact.example/old.zip",
+            },
+            {
+                "id": 250, "name": "pr-preview-reports", "expired": False,
+                "archive_download_url": "https://artifact.example/new.zip",
+            },
+        ])
+        api.artifacts[80] = items
+        api.zips["https://artifact.example/new.zip"] = _zip_with_files(
+            {"index.html": b"paged ok", "pr/7/index.html": b"scoped", ".nojekyll": b""}
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "site"
+            publish_pr_previews.assemble_site(
+                REPO, "manual.yml", _main_dir(tmp), out, api.get_json, api.get_bytes,
+                overlay_workflow="scenarios.yml", overlay_subdir="reports/pr",
+                overlay_default_branch=True, default_branch="release/main",
+            )
+            self.assertEqual((out / "reports" / "pr" / "index.html").read_bytes(), b"paged ok")
+            self.assertEqual((out / "reports" / "pr" / "pr" / "7" / "index.html").read_bytes(), b"scoped")
+            self.assertTrue((out / "reports" / "pr" / ".nojekyll").is_file())
+            self.assertFalse((out / ".nojekyll").exists())
+            self.assertFalse((out / "pr" / "7").exists())
+        self.assertTrue(any("branch=release%2Fmain" in u for u in api.requests))
 
     def test_default_branch_overlay_absent_or_bad_archive_preserves_site(self) -> None:
         symlink_zip = io.BytesIO()
@@ -1877,7 +2014,7 @@ class DefaultBranchOverlayTests(unittest.TestCase):
                     REPO, "manual.yml", main, out, api.get_json, api.get_bytes,
                     overlay_default_branch=True, default_branch="main",
                 )
-            for bad_branch in ("", "   ", "main\n", "main\x00"):
+            for bad_branch in ("", "   ", " main", "main ", "main\n", "main\x00"):
                 with self.subTest(bad_branch=bad_branch):
                     with self.assertRaises(ValueError):
                         publish_pr_previews.assemble_site(
@@ -1886,7 +2023,7 @@ class DefaultBranchOverlayTests(unittest.TestCase):
                             overlay_default_branch=True, default_branch=bad_branch,
                         )
             for bad_subdir in (
-                "pr", "PR", "pr/scenarios", "docs", "assets", "assets/sub",
+                "pr", "PR", "PR/scenarios", "pr/scenarios", "docs", "assets", "assets/sub",
                 "index.html", "version.html", "build.json", "search.json",
                 "sitemap.xml", "sitemap.xml.gz", ".nojekyll", ".hidden", "scenarios/.hidden",
             ):
@@ -1920,13 +2057,16 @@ class DefaultBranchOverlayTests(unittest.TestCase):
             self.assertEqual((out / "docs" / "guide.html").read_bytes(), b"guide")
             self.assertEqual((out / "docs" / "scenarios" / "index.html").read_bytes(), b"nested main")
 
-    def test_default_branch_overlay_skips_existing_or_case_colliding_main_paths(self) -> None:
+    def test_default_branch_overlay_skips_existing_case_colliding_and_symlink_main_paths(self) -> None:
         scenarios = [
-            ("exact_dir", "scenarios", lambda m: ((m / "scenarios").mkdir(), (m / "scenarios" / "keep.html").write_bytes(b"rel"))),
-            ("case_dir", "scenarios", lambda m: ((m / "Scenarios").mkdir(), (m / "Scenarios" / "keep.html").write_bytes(b"rel"))),
-            ("regular_file", "scenarios", lambda m: (m / "scenarios").write_bytes(b"rel file")),
-            ("nested_leaf", "docs/scenarios", lambda m: ((m / "docs" / "scenarios").mkdir(parents=True), (m / "docs" / "scenarios" / "keep.html").write_bytes(b"rel"))),
-            ("parent_case", "docs/scenarios", lambda m: ((m / "DOCS").mkdir(), (m / "DOCS" / "keep.html").write_bytes(b"rel"))),
+            ("exact_dir", "scenarios", lambda m, _o: ((m / "scenarios").mkdir(), (m / "scenarios" / "keep.html").write_bytes(b"rel"))),
+            ("case_dir", "scenarios", lambda m, _o: ((m / "Scenarios").mkdir(), (m / "Scenarios" / "keep.html").write_bytes(b"rel"))),
+            ("regular_file", "scenarios", lambda m, _o: (m / "scenarios").write_bytes(b"rel file")),
+            ("nested_leaf", "docs/scenarios", lambda m, _o: ((m / "docs" / "scenarios").mkdir(parents=True), (m / "docs" / "scenarios" / "keep.html").write_bytes(b"rel"))),
+            ("parent_case", "docs/scenarios", lambda m, _o: ((m / "DOCS").mkdir(), (m / "DOCS" / "keep.html").write_bytes(b"rel"))),
+            ("symlink_leaf", "scenarios", lambda m, o: (m / "scenarios").symlink_to(o)),
+            ("dangling_symlink_leaf", "scenarios", lambda m, o: (m / "scenarios").symlink_to(o / "missing")),
+            ("symlink_parent", "docs/scenarios", lambda m, o: (m / "docs").symlink_to(o)),
         ]
         for label, subdir, setup in scenarios:
             with self.subTest(collision=label):
@@ -1939,9 +2079,27 @@ class DefaultBranchOverlayTests(unittest.TestCase):
                     artifact_name="pr-preview-reports", raw_zip=True, head_branch="main",
                 )
                 with tempfile.TemporaryDirectory() as tmp:
+                    outside = Path(tmp) / "outside"
+                    outside.mkdir()
+                    (outside / "keep.txt").write_bytes(b"safe")
                     main = _main_dir(tmp)
-                    setup(main)
+                    setup(main, outside)
                     out = Path(tmp) / "site"
+                    # shutil.copytree copies symlinks when symlinks=True; mirror that for the copied tree check.
+                    if "symlink" in label:
+                        out.mkdir()
+                        (out / "index.html").write_bytes(b"<h1>release 1.2.3</h1>")
+                        setup(out, outside)
+                        with self.assertRaises(ValueError):
+                            publish_pr_previews.replace_overlay_subdir(
+                                out,
+                                publish_pr_previews.validate_overlay_subdir(subdir),
+                                _zip_with_files({"index.html": b"bad"}),
+                                allow_replace=False,
+                            )
+                        self.assertEqual((outside / "keep.txt").read_bytes(), b"safe")
+                        self.assertFalse((outside / "scenarios").exists())
+                        continue
                     published = publish_pr_previews.assemble_site(
                         REPO, "manual.yml", main, out, api.get_json, api.get_bytes,
                         overlay_workflow="scenarios.yml", overlay_subdir=subdir,
@@ -1962,7 +2120,7 @@ class DefaultBranchOverlayTests(unittest.TestCase):
                     else:
                         self.assertEqual((out / "DOCS" / "keep.html").read_bytes(), b"rel")
 
-        # Direct replace_overlay_subdir(..., allow_replace=False) refusal.
+        # Direct replace_overlay_subdir(..., allow_replace=False) refusal & empty parent cleanup on rename failure.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             target = root / "site"
@@ -1976,6 +2134,22 @@ class DefaultBranchOverlayTests(unittest.TestCase):
                     allow_replace=False,
                 )
             self.assertEqual((target / "Scenarios" / "keep.html").read_bytes(), b"rel")
+
+            clean_target = root / "clean_site"
+            clean_target.mkdir()
+            stage_parent = root / "stage"
+            stage_parent.mkdir()
+            with mock.patch.object(os, "rename", side_effect=OSError("boom")):
+                with self.assertRaises(OSError):
+                    publish_pr_previews.replace_overlay_subdir(
+                        clean_target,
+                        publish_pr_previews.validate_overlay_subdir("nested/deep/scenarios"),
+                        _zip_with_files({"index.html": b"new"}),
+                        stage_parent=stage_parent,
+                        allow_replace=False,
+                    )
+            self.assertFalse((clean_target / "nested").exists())
+            self.assertEqual(list(stage_parent.iterdir()), [])
 
     def test_cli_assemble_forwards_default_branch_overlay_flags(self) -> None:
         api = FakeGitHub()
@@ -2154,14 +2328,17 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
                         any(a.startswith("--overlay-workflow") for a in json.loads(args_file.read_text(encoding="utf-8")))
                     )
 
-            for label, ov_wf, ov_art, ov_sub, ov_default, expected_tail in (
-                ("whitespace_skipped", "   \t ", "", "", "", None),
+            for label, ov_wf, ov_art, ov_sub, ov_default, release_wf, stub_restored, expected_pub, expected_tail in (
+                ("whitespace_skipped", "   \t ", "", "", "", "", "true", "published=true\n", None),
                 (
                     "defaults",
                     "scenarios.yml",
                     "",
                     "",
                     "false",
+                    "",
+                    "true",
+                    "published=true\n",
                     [
                         "--overlay-workflow=scenarios.yml",
                         "--overlay-artifact=pr-preview-reports",
@@ -2174,6 +2351,9 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
                     "my-reports",
                     "verify/reports",
                     "  ",
+                    "",
+                    "true",
+                    "published=true\n",
                     [
                         "--overlay-workflow=scenarios.yml",
                         "--overlay-artifact=my-reports",
@@ -2185,7 +2365,10 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
                     "scenarios.yml",
                     "pr-preview-reports",
                     "scenarios",
+                    " true ",
+                    "",
                     "true",
+                    "published=true\n",
                     [
                         "--overlay-workflow=scenarios.yml",
                         "--overlay-artifact=pr-preview-reports",
@@ -2193,6 +2376,34 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
                         "--overlay-default-branch",
                         "--default-branch=main",
                     ],
+                ),
+                (
+                    "default_branch_with_release_restored",
+                    "scenarios.yml",
+                    "pr-preview-reports",
+                    "scenarios",
+                    "true",
+                    "release.yml",
+                    "true",
+                    "published=true\n",
+                    [
+                        "--overlay-workflow=scenarios.yml",
+                        "--overlay-artifact=pr-preview-reports",
+                        "--overlay-subdir=scenarios",
+                        "--overlay-default-branch",
+                        "--default-branch=main",
+                    ],
+                ),
+                (
+                    "default_branch_with_release_missing",
+                    "scenarios.yml",
+                    "pr-preview-reports",
+                    "scenarios",
+                    "true",
+                    "release.yml",
+                    "false",
+                    "published=false\n",
+                    None,
                 ),
             ):
                 with self.subTest(overlay_case=label):
@@ -2215,11 +2426,12 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
                             "OVERLAY_DEFAULT_BRANCH": ov_default,
                             "TARGET_REPO": REPO,
                             "DEFAULT_BRANCH": "main",
-                            "RELEASE_WORKFLOW": "",
-                            "RELEASE_TAG": "",
-                            "RELEASE_COMMIT": "",
-                            "ALLOW_MISSING_RELEASE_BUNDLE": "false",
+                            "RELEASE_WORKFLOW": release_wf,
+                            "RELEASE_TAG": "v1.8.0" if release_wf else "",
+                            "RELEASE_COMMIT": SHA_A if release_wf else "",
+                            "ALLOW_MISSING_RELEASE_BUNDLE": "true" if release_wf else "false",
                             "RELEASE_BUNDLE_WAIT_SECONDS": "120",
+                            "STUB_RESTORED": stub_restored,
                             "STUB_ARGS_FILE": str(overlay_args),
                         },
                         capture_output=True,
@@ -2227,7 +2439,10 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
                         check=False,
                     )
                     self.assertEqual(overlay_proc.returncode, 0, msg=overlay_proc.stderr)
-                    self.assertEqual(overlay_out.read_text(encoding="utf-8"), "published=true\n")
+                    self.assertEqual(overlay_out.read_text(encoding="utf-8"), expected_pub)
+                    if expected_pub == "published=false\n":
+                        self.assertFalse(overlay_args.exists())
+                        continue
                     parsed_args = json.loads(overlay_args.read_text(encoding="utf-8"))
                     if expected_tail is None:
                         self.assertFalse(any(a.startswith("--overlay-workflow") for a in parsed_args))
@@ -2235,10 +2450,14 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
                     else:
                         self.assertEqual(parsed_args[-len(expected_tail) :], expected_tail)
 
-            for bad_label, ov_wf, ov_default, default_branch, expected_err in (
-                ("missing_workflow", "", "true", "main", "requires overlay-workflow"),
-                ("missing_branch", "scenarios.yml", "true", "", "default_branch"),
-                ("invalid_bool", "scenarios.yml", "yes", "main", "Invalid overlay-default-branch"),
+            for bad_label, ov_wf, ov_default, default_branch, release_wf, expected_err in (
+                ("missing_workflow", "", "true", "main", "", "requires overlay-workflow"),
+                ("missing_workflow_release_missing", "", "true", "main", "release.yml", "requires overlay-workflow"),
+                ("missing_branch", "scenarios.yml", "true", "", "", "default_branch"),
+                ("invalid_bool", "scenarios.yml", "yes", "main", "", "Invalid overlay-default-branch"),
+                ("internal_space", "scenarios.yml", "tr ue", "main", "", "Invalid overlay-default-branch"),
+                ("internal_newline", "scenarios.yml", "tr\nue", "main", "", "Invalid overlay-default-branch"),
+                ("uppercase", "scenarios.yml", "TRUE", "main", "", "Invalid overlay-default-branch"),
             ):
                 with self.subTest(bad_default_branch_case=bad_label):
                     bad_out = tmp_dir / f"out-bad-{bad_label}.txt"
@@ -2259,11 +2478,12 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
                             "OVERLAY_DEFAULT_BRANCH": ov_default,
                             "TARGET_REPO": REPO,
                             "DEFAULT_BRANCH": default_branch,
-                            "RELEASE_WORKFLOW": "",
-                            "RELEASE_TAG": "",
-                            "RELEASE_COMMIT": "",
-                            "ALLOW_MISSING_RELEASE_BUNDLE": "false",
+                            "RELEASE_WORKFLOW": release_wf,
+                            "RELEASE_TAG": "v1.8.0" if release_wf else "",
+                            "RELEASE_COMMIT": SHA_A if release_wf else "",
+                            "ALLOW_MISSING_RELEASE_BUNDLE": "true" if release_wf else "false",
                             "RELEASE_BUNDLE_WAIT_SECONDS": "120",
+                            "STUB_RESTORED": "false",
                         },
                         capture_output=True,
                         text=True,

@@ -12,7 +12,7 @@ on:
         type: string
         default: manual.yml
       overlay-workflow:
-        description: Optional workflow filename supplying an overlay artifact for open PR head commits.
+        description: Optional workflow filename supplying an overlay artifact for open PR head commits (and default-branch workflow_dispatch runs when overlay-default-branch is 'true').
         required: false
         type: string
         default: ''

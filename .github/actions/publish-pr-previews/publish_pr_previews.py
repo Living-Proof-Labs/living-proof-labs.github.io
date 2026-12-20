@@ -277,11 +277,10 @@ def validate_overlay_workflow(overlay_workflow: str) -> str:
 
 
 def validate_default_branch(default_branch: str) -> str:
-    """Validate and return a non-empty default branch name."""
-    branch = default_branch.strip()
-    if not branch or _has_control_chars(default_branch):
+    """Validate and return a non-empty default branch name without surrounding whitespace."""
+    if not default_branch or default_branch != default_branch.strip() or _has_control_chars(default_branch):
         raise ValueError(f"Invalid default branch name: {default_branch!r}")
-    return branch
+    return default_branch
 
 
 def validate_default_branch_overlay_subdir(subdir_rel: PurePosixPath) -> PurePosixPath:
@@ -314,7 +313,10 @@ def _find_existing_case_insensitive_collision(root: Path, subdir_rel: PurePosixP
             return current
         part_lower = part.lower()
         is_leaf = idx == len(subdir_rel.parts) - 1
-        matches = [entry for entry in current.iterdir() if entry.name.lower() == part_lower]
+        matches = sorted(
+            (entry for entry in current.iterdir() if entry.name.lower() == part_lower),
+            key=lambda entry: entry.name,
+        )
         if not matches:
             return None
         if is_leaf:
@@ -343,6 +345,14 @@ def _check_overlay_target(pr_dir: Path, subdir_rel: PurePosixPath) -> tuple[Path
     return pr_root, overlay_dir
 
 
+def _cleanup_created_parents(created_parents: list[Path]) -> None:
+    for parent in reversed(created_parents):
+        try:
+            parent.rmdir()
+        except OSError:
+            break
+
+
 def replace_overlay_subdir(
     pr_dir: Path,
     subdir_rel: PurePosixPath,
@@ -365,22 +375,41 @@ def replace_overlay_subdir(
         stage_dir = Path(stage_root) / "overlay"
         extract_overlay_from_zip(zip_bytes, stage_dir)
 
-        overlay_dir.parent.mkdir(parents=True, exist_ok=True)
         _, overlay_dir = _check_overlay_target(pr_dir, subdir_rel)
         if not allow_replace:
             collision = _find_existing_case_insensitive_collision(pr_root, subdir_rel)
             if collision is not None:
                 raise ValueError(f"Refusing to overwrite existing path: {collision}")
 
-        backup_dir: Path | None = None
-        if overlay_dir.exists():
-            backup_dir = Path(stage_root) / "backup"
-            os.rename(overlay_dir, backup_dir)
+        created_parents: list[Path] = []
+        current = pr_root
         try:
-            os.rename(stage_dir, overlay_dir)
+            for part in subdir_rel.parts[:-1]:
+                current = current / part
+                if not current.exists():
+                    current.mkdir()
+                    created_parents.append(current)
+
+            _, overlay_dir = _check_overlay_target(pr_dir, subdir_rel)
+            if not allow_replace:
+                collision = _find_existing_case_insensitive_collision(pr_root, subdir_rel)
+                if collision is not None:
+                    raise ValueError(f"Refusing to overwrite existing path: {collision}")
+
+            backup_dir: Path | None = None
+            if overlay_dir.exists():
+                if not allow_replace:
+                    raise ValueError(f"Refusing to overwrite existing path: {overlay_dir}")
+                backup_dir = Path(stage_root) / "backup"
+                os.rename(overlay_dir, backup_dir)
+            try:
+                os.rename(stage_dir, overlay_dir)
+            except Exception:
+                if backup_dir is not None and backup_dir.exists() and not overlay_dir.exists():
+                    os.rename(backup_dir, overlay_dir)
+                raise
         except Exception:
-            if backup_dir is not None and backup_dir.exists() and not overlay_dir.exists():
-                os.rename(backup_dir, overlay_dir)
+            _cleanup_created_parents(created_parents)
             raise
 
 
@@ -428,6 +457,11 @@ def is_trusted_default_branch_overlay_run(run: dict[str, Any], repo: str, branch
     )
 
 
+def _is_https_url(url: str) -> bool:
+    parsed = urllib.parse.urlsplit(url)
+    return parsed.scheme == "https" and bool(parsed.netloc)
+
+
 def _find_overlay_artifact_in_runs(
     get_json: GetJson,
     repo: str,
@@ -435,13 +469,18 @@ def _find_overlay_artifact_in_runs(
     candidates: list[dict[str, Any]],
 ) -> tuple[dict[str, Any], str] | None:
     encoded_artifact = urllib.parse.quote(artifact_name, safe="")
+    seen_run_ids: set[int] = set()
     for run in sorted(
         candidates,
         key=lambda r: (int(r["id"]), int(r.get("run_attempt") or 1)),
         reverse=True,
     ):
+        run_id = int(run["id"])
+        if run_id in seen_run_ids:
+            continue
+        seen_run_ids.add(run_id)
         artifacts_url = (
-            f"{API}/repos/{repo}/actions/runs/{int(run['id'])}/artifacts?name={encoded_artifact}"
+            f"{API}/repos/{repo}/actions/runs/{run_id}/artifacts?name={encoded_artifact}"
         )
         matching_artifacts = [
             artifact
@@ -451,8 +490,10 @@ def _find_overlay_artifact_in_runs(
         matching_artifacts.sort(key=lambda a: int(a.get("id") or 0), reverse=True)
         for artifact in matching_artifacts:
             download_url = artifact.get("archive_download_url")
-            if isinstance(download_url, str) and download_url.strip():
-                return run, download_url
+            if isinstance(download_url, str):
+                cleaned_url = download_url.strip()
+                if _is_https_url(cleaned_url):
+                    return run, cleaned_url
     return None
 
 
@@ -495,15 +536,34 @@ def find_overlay_artifact_url(
 def _find_default_branch_overlay_run_and_url(
     get_json: GetJson, repo: str, workflow: str, artifact_name: str, branch: str
 ) -> tuple[dict[str, Any], str] | None:
+    """Scan default-branch workflow_dispatch runs newest-page-first and stop at the first valid artifact.
+
+    Unlike head_sha queries, default-branch run history grows without bound, so eager
+    full pagination would waste API calls and eventually hard-fail deploys past MAX_PAGES.
+    """
     encoded_workflow = urllib.parse.quote(workflow, safe="")
     encoded_branch = urllib.parse.quote(branch, safe="")
-    runs_url = (
+    base_url = (
         f"{API}/repos/{repo}/actions/workflows/{encoded_workflow}/runs"
         f"?branch={encoded_branch}&event={DEFAULT_BRANCH_OVERLAY_EVENT}&status=success"
     )
-    runs = paginate(get_json, runs_url, "workflow_runs")
-    candidates = [run for run in runs if is_trusted_default_branch_overlay_run(run, repo, branch)]
-    return _find_overlay_artifact_in_runs(get_json, repo, artifact_name, candidates)
+    for page in range(1, MAX_PAGES + 1):
+        data = get_json(f"{base_url}&per_page={PAGE_SIZE}&page={page}")
+        batch = data.get("workflow_runs", [])
+        candidates = [
+            run for run in batch if is_trusted_default_branch_overlay_run(run, repo, branch)
+        ]
+        found = _find_overlay_artifact_in_runs(get_json, repo, artifact_name, candidates)
+        if found is not None:
+            return found
+        if len(batch) < PAGE_SIZE:
+            return None
+    print(
+        f"Warning: searched {MAX_PAGES * PAGE_SIZE} default-branch runs of {workflow} on {branch} "
+        f"without finding an unexpired {artifact_name} artifact; skipping default-branch overlay",
+        file=sys.stderr,
+    )
+    return None
 
 
 def find_default_branch_overlay_artifact_url(
@@ -919,7 +979,7 @@ def main(argv: list[str] | None = None) -> int:
     assemble.add_argument(
         "--overlay-workflow",
         default="",
-        help="Optional workflow filename supplying an overlay artifact for open PR head commits",
+        help="Optional workflow filename supplying an overlay artifact for open PR head commits (and default-branch workflow_dispatch runs with --overlay-default-branch)",
     )
     assemble.add_argument(
         "--overlay-artifact",

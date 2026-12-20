@@ -201,7 +201,12 @@ Rules the pieces enforce together:
    files, dotfiles, and any path already present in the released manual
    (case-insensitively) are never overwritten. When no unexpired default-branch
    artifact exists, or downloading, validating, or extracting it fails, the
-   released manual and open PR previews still publish unchanged.
+   released manual and open PR previews still publish unchanged. Set
+   `overlay-default-branch: 'true'` on both the preview workflow and the
+   release deploy call to `publish-pr-previews`, or a release deploy will omit
+   `<overlay-subdir>/` until the next preview refresh; triggering events must
+   include `github.event.repository.default_branch` (for example, `schedule`
+   events omit it).
 3. **One deployer lock.** Every deployment of a repository's site runs inside the
    concurrency group `repository-manual-pages` (cancel-in-progress is off) and
    assembles *main plus the current open previews* inside that lock. A release's own
