@@ -22,19 +22,25 @@ import math
 import os
 import re
 import shutil
+import stat
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+import zlib
 from collections.abc import Callable
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 API = "https://api.github.com"
 PREVIEW_ARTIFACT = "pr-preview-site"
+DEFAULT_OVERLAY_ARTIFACT = "pr-preview-reports"
+DEFAULT_OVERLAY_SUBDIR = "reports"
+OVERLAY_EVENTS = frozenset({"workflow_dispatch", "pull_request"})
 PAGE_SIZE = 100
 MAX_PAGES = 30
 RELEASE_TAG = re.compile(r"^v(\d+\.\d+\.\d+)$")
@@ -100,6 +106,25 @@ def paginate(get_json: GetJson, url: str, key: str | None = None) -> list[Any]:
     raise RuntimeError(f"More than {MAX_PAGES * PAGE_SIZE} items at {url}; refusing to truncate")
 
 
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def _validate_archive_member_path(name: str, target_root: Path, *, is_dir: bool) -> Path:
+    if "\x00" in name or "\\" in name:
+        raise ValueError(f"Unsafe path in archive: {name}")
+    posix = PurePosixPath(name)
+    win = PureWindowsPath(name)
+    if posix.is_absolute() or win.is_absolute() or win.drive or ".." in posix.parts:
+        raise ValueError(f"Unsafe path in archive: {name}")
+    dest_path = (target_root / Path(*posix.parts)).resolve()
+    if dest_path != target_root and target_root not in dest_path.parents:
+        raise ValueError(f"Path escapes target directory: {name}")
+    if not is_dir and dest_path == target_root:
+        raise ValueError(f"Unsafe file path in archive: {name}")
+    return dest_path
+
+
 def safe_extract_tar_bytes(tar_bytes: bytes, target_dir: Path) -> None:
     """Safely extract tar bytes into target_dir, rejecting unsafe paths and links."""
     target_root = target_dir.resolve()
@@ -112,14 +137,9 @@ def safe_extract_tar_bytes(tar_bytes: bytes, target_dir: Path) -> None:
             if not (member.isreg() or member.isdir()):
                 raise ValueError(f"Unsupported archive entry type: {member.name}")
 
-            member_path = Path(member.name)
-            if member_path.is_absolute() or ".." in member_path.parts:
-                raise ValueError(f"Unsafe path in archive: {member.name}")
-
-            dest_path = (target_root / member_path).resolve()
-            if dest_path != target_root and target_root not in dest_path.parents:
-                raise ValueError(f"Path escapes target directory: {member.name}")
-
+            dest_path = _validate_archive_member_path(
+                member.name, target_root, is_dir=member.isdir()
+            )
             if member.isdir():
                 dest_path.mkdir(parents=True, exist_ok=True)
             else:
@@ -131,6 +151,34 @@ def safe_extract_tar_bytes(tar_bytes: bytes, target_dir: Path) -> None:
                     shutil.copyfileobj(extracted, out_f)
 
 
+def _safe_extract_zip(zf: zipfile.ZipFile, target_dir: Path) -> None:
+    target_root = target_dir.resolve()
+    target_root.mkdir(parents=True, exist_ok=True)
+
+    for info in zf.infolist():
+        mode = info.external_attr >> 16
+        if stat.S_ISLNK(mode):
+            raise ValueError(f"Unsafe symlink in archive: {info.filename}")
+        file_type = stat.S_IFMT(mode)
+        if file_type not in (0, stat.S_IFREG, stat.S_IFDIR):
+            raise ValueError(f"Unsupported archive entry type: {info.filename}")
+
+        is_dir = info.is_dir() or file_type == stat.S_IFDIR
+        dest_path = _validate_archive_member_path(info.filename, target_root, is_dir=is_dir)
+        if is_dir:
+            dest_path.mkdir(parents=True, exist_ok=True)
+        else:
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as extracted, open(dest_path, "wb") as out_f:
+                shutil.copyfileobj(extracted, out_f)
+
+
+def safe_extract_zip_bytes(zip_bytes: bytes, target_dir: Path) -> None:
+    """Safely extract zip bytes into target_dir, rejecting unsafe paths, links, and special entries."""
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+        _safe_extract_zip(zf, target_dir)
+
+
 def extract_preview_from_zip(zip_bytes: bytes, target_dir: Path) -> None:
     """Extract pr-preview.tar from a GitHub Actions artifact zip into target_dir."""
     with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
@@ -139,6 +187,109 @@ def extract_preview_from_zip(zip_bytes: bytes, target_dir: Path) -> None:
             raise ValueError(f"Artifact zip missing pr-preview.tar (found: {names})")
         tar_bytes = zf.read("pr-preview.tar")
     safe_extract_tar_bytes(tar_bytes, target_dir)
+
+
+def extract_overlay_from_zip(zip_bytes: bytes, target_dir: Path) -> None:
+    """Extract an overlay artifact zip (either wrapped pr-preview.tar or raw files) into target_dir."""
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+        infos = zf.infolist()
+        if not infos:
+            raise ValueError("Overlay artifact zip is empty")
+        if len(infos) == 1 and infos[0].filename == "pr-preview.tar":
+            mode = infos[0].external_attr >> 16
+            file_type = stat.S_IFMT(mode)
+            if file_type not in (0, stat.S_IFREG) or infos[0].is_dir():
+                raise ValueError("Unsafe pr-preview.tar entry in overlay archive")
+            safe_extract_tar_bytes(zf.read(infos[0]), target_dir)
+        else:
+            _safe_extract_zip(zf, target_dir)
+    if not any(path.is_file() for path in target_dir.rglob("*")):
+        raise ValueError("Overlay artifact archive contains no files")
+
+
+def validate_overlay_subdir(overlay_subdir: str) -> PurePosixPath:
+    """Validate and return a safe relative subdirectory path inside pr/<number>/."""
+    if _has_control_chars(overlay_subdir) or "\\" in overlay_subdir:
+        raise ValueError(f"Invalid overlay subdir: {overlay_subdir!r}")
+    if overlay_subdir != overlay_subdir.strip():
+        raise ValueError(f"Invalid overlay subdir: {overlay_subdir!r}")
+    if overlay_subdir.startswith("/"):
+        raise ValueError(f"Overlay subdir must be relative: {overlay_subdir!r}")
+    cleaned = overlay_subdir[:-1] if overlay_subdir.endswith("/") else overlay_subdir
+    if not cleaned:
+        raise ValueError(f"Overlay subdir must be non-empty: {overlay_subdir!r}")
+    win = PureWindowsPath(cleaned)
+    if win.is_absolute() or win.drive:
+        raise ValueError(f"Overlay subdir must be relative: {overlay_subdir!r}")
+    parts = cleaned.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"Unsafe overlay subdir: {overlay_subdir!r}")
+    return PurePosixPath(*parts)
+
+
+def validate_overlay_artifact(overlay_artifact: str) -> str:
+    """Validate and return a non-empty overlay artifact name."""
+    name = overlay_artifact.strip()
+    if not name or _has_control_chars(name):
+        raise ValueError(f"Invalid overlay artifact name: {overlay_artifact!r}")
+    return name
+
+
+def validate_overlay_workflow(overlay_workflow: str) -> str:
+    """Validate and return a trimmed overlay workflow filename (empty string disables overlays)."""
+    workflow = overlay_workflow.strip()
+    if workflow and _has_control_chars(workflow):
+        raise ValueError(f"Invalid overlay workflow name: {overlay_workflow!r}")
+    return workflow
+
+
+def _check_overlay_target(pr_dir: Path, subdir_rel: PurePosixPath) -> tuple[Path, Path]:
+    if pr_dir.is_symlink():
+        raise ValueError(f"Refusing to modify symlinked preview directory: {pr_dir}")
+    pr_root = pr_dir.resolve()
+    current = pr_root
+    for part in subdir_rel.parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f"Refusing to traverse or replace symlink in preview: {subdir_rel}")
+        if current.exists() and not current.is_dir():
+            raise ValueError(f"Overlay path component is not a directory: {subdir_rel}")
+    overlay_dir = current.resolve()
+    if overlay_dir == pr_root or pr_root not in overlay_dir.parents:
+        raise ValueError(f"Overlay subdir escapes PR preview directory: {subdir_rel}")
+    return pr_root, overlay_dir
+
+
+def replace_overlay_subdir(
+    pr_dir: Path,
+    subdir_rel: PurePosixPath,
+    zip_bytes: bytes,
+    *,
+    stage_parent: Path | None = None,
+) -> None:
+    """Stage overlay extraction on the same filesystem and atomically replace pr_dir/subdir_rel."""
+    pr_root, overlay_dir = _check_overlay_target(pr_dir, subdir_rel)
+    staging_parent = stage_parent if stage_parent is not None else pr_root.parent
+
+    with tempfile.TemporaryDirectory(
+        prefix="living-proof-labs-overlay-", dir=staging_parent
+    ) as stage_root:
+        stage_dir = Path(stage_root) / "overlay"
+        extract_overlay_from_zip(zip_bytes, stage_dir)
+
+        overlay_dir.parent.mkdir(parents=True, exist_ok=True)
+        _, overlay_dir = _check_overlay_target(pr_dir, subdir_rel)
+
+        backup_dir: Path | None = None
+        if overlay_dir.exists():
+            backup_dir = Path(stage_root) / "backup"
+            os.rename(overlay_dir, backup_dir)
+        try:
+            os.rename(stage_dir, overlay_dir)
+        except Exception:
+            if backup_dir is not None and backup_dir.exists() and not overlay_dir.exists():
+                os.rename(backup_dir, overlay_dir)
+            raise
 
 
 def is_same_repo_pr(pr: dict[str, Any], repo: str) -> bool:
@@ -161,6 +312,17 @@ def is_trusted_preview_run(run: dict[str, Any], repo: str, head_sha: str) -> boo
     )
 
 
+def is_trusted_overlay_run(run: dict[str, Any], repo: str, head_sha: str) -> bool:
+    """An overlay run counts only if it was a successful same-repo dispatch or PR run of this head."""
+    head_repo = (run.get("head_repository") or {}).get("full_name")
+    return (
+        run.get("head_sha") == head_sha
+        and run.get("conclusion") == "success"
+        and run.get("event") in OVERLAY_EVENTS
+        and head_repo == repo
+    )
+
+
 def find_preview_artifact_url(
     get_json: GetJson, repo: str, workflow: str, head_sha: str
 ) -> str | None:
@@ -179,6 +341,35 @@ def find_preview_artifact_url(
         for artifact in paginate(get_json, artifacts_url, "artifacts"):
             if artifact.get("name") == PREVIEW_ARTIFACT and not artifact.get("expired", False):
                 return str(artifact["archive_download_url"])
+    return None
+
+
+def find_overlay_artifact_url(
+    get_json: GetJson, repo: str, workflow: str, artifact_name: str, head_sha: str
+) -> str | None:
+    """Return the archive URL of the newest valid overlay artifact for exactly head_sha."""
+    encoded_workflow = urllib.parse.quote(workflow, safe="")
+    encoded_artifact = urllib.parse.quote(artifact_name, safe="")
+    runs_url = (
+        f"{API}/repos/{repo}/actions/workflows/{encoded_workflow}/runs"
+        f"?head_sha={head_sha}&status=success"
+    )
+    runs = paginate(get_json, runs_url, "workflow_runs")
+    candidates = [run for run in runs if is_trusted_overlay_run(run, repo, head_sha)]
+    for run in sorted(candidates, key=lambda r: (int(r["id"]), int(r.get("run_attempt") or 1)), reverse=True):
+        artifacts_url = (
+            f"{API}/repos/{repo}/actions/runs/{int(run['id'])}/artifacts?name={encoded_artifact}"
+        )
+        matching_artifacts = [
+            artifact
+            for artifact in paginate(get_json, artifacts_url, "artifacts")
+            if artifact.get("name") == artifact_name and artifact.get("expired") is False
+        ]
+        matching_artifacts.sort(key=lambda a: int(a.get("id") or 0), reverse=True)
+        for artifact in matching_artifacts:
+            download_url = artifact.get("archive_download_url")
+            if isinstance(download_url, str) and download_url.strip():
+                return download_url
     return None
 
 
@@ -240,12 +431,24 @@ def assemble_site(
     output_dir: Path,
     get_json: GetJson,
     get_bytes: GetBytes,
+    *,
+    overlay_workflow: str = "",
+    overlay_artifact: str = DEFAULT_OVERLAY_ARTIFACT,
+    overlay_subdir: str = DEFAULT_OVERLAY_SUBDIR,
 ) -> list[dict[str, Any]]:
     """Copy main_dir unchanged into output_dir and add eligible previews under pr/<number>/."""
     check_main_dir(main_dir)
+    overlay_wf = validate_overlay_workflow(overlay_workflow)
+    validated_overlay_artifact = ""
+    validated_overlay_subdir: PurePosixPath | None = None
+    if overlay_wf:
+        validated_overlay_artifact = validate_overlay_artifact(overlay_artifact)
+        validated_overlay_subdir = validate_overlay_subdir(overlay_subdir)
+
     if output_dir.exists():
         shutil.rmtree(output_dir)
     shutil.copytree(main_dir, output_dir)
+    overlay_stage_parent = output_dir.resolve().parent
 
     pulls = paginate(get_json, f"{API}/repos/{repo}/pulls?state=open")
 
@@ -282,6 +485,44 @@ def assemble_site(
             print(f"Warning: failed to publish PR #{number}: {exc}", file=sys.stderr)
             if pr_dir.exists():
                 shutil.rmtree(pr_dir)
+            continue
+
+        if overlay_wf and validated_overlay_subdir is not None:
+            try:
+                overlay_url = find_overlay_artifact_url(
+                    get_json, repo, overlay_wf, validated_overlay_artifact, head_sha
+                )
+                if overlay_url is None:
+                    print(
+                        f"Skipping overlay for PR #{number}: no successful {overlay_wf} "
+                        f"artifact {validated_overlay_artifact} for {head_sha[:7]}",
+                        file=sys.stderr,
+                    )
+                else:
+                    replace_overlay_subdir(
+                        pr_dir,
+                        validated_overlay_subdir,
+                        get_bytes(overlay_url),
+                        stage_parent=overlay_stage_parent,
+                    )
+                    print(
+                        f"Applied overlay {validated_overlay_artifact} from {overlay_wf} "
+                        f"to PR #{number} ({head_sha[:7]}) -> pr/{number}/{validated_overlay_subdir}/"
+                    )
+            except (
+                urllib.error.URLError,
+                ValueError,
+                zipfile.BadZipFile,
+                zipfile.LargeZipFile,
+                tarfile.TarError,
+                zlib.error,
+                EOFError,
+                OSError,
+            ) as exc:
+                print(
+                    f"Warning: failed to apply overlay for PR #{number}: {exc}",
+                    file=sys.stderr,
+                )
 
     pr_root = output_dir / "pr"
     pr_root.mkdir(parents=True, exist_ok=True)
@@ -467,6 +708,21 @@ def main(argv: list[str] | None = None) -> int:
     assemble.add_argument("--workflow", default="manual.yml", help="Preview workflow filename")
     assemble.add_argument("--main-dir", required=True, type=Path, help="Main manual HTML directory")
     assemble.add_argument("--output-dir", required=True, type=Path, help="Combined Pages directory")
+    assemble.add_argument(
+        "--overlay-workflow",
+        default="",
+        help="Optional workflow filename supplying an overlay artifact for open PR head commits",
+    )
+    assemble.add_argument(
+        "--overlay-artifact",
+        default=DEFAULT_OVERLAY_ARTIFACT,
+        help="Overlay artifact name to download from --overlay-workflow",
+    )
+    assemble.add_argument(
+        "--overlay-subdir",
+        default=DEFAULT_OVERLAY_SUBDIR,
+        help="Target subdirectory inside each pr/<number>/ preview for the overlay artifact",
+    )
 
     release = sub.add_parser("resolve-release", help="Resolve the latest published release")
     release.add_argument("--repo", required=True, help="owner/repo")
@@ -531,7 +787,17 @@ def main(argv: list[str] | None = None) -> int:
         _write_outputs({"restored": "true"})
         return 0
 
-    assemble_site(args.repo, args.workflow, args.main_dir, args.output_dir, get_json, get_bytes)
+    assemble_site(
+        args.repo,
+        args.workflow,
+        args.main_dir,
+        args.output_dir,
+        get_json,
+        get_bytes,
+        overlay_workflow=args.overlay_workflow,
+        overlay_artifact=args.overlay_artifact,
+        overlay_subdir=args.overlay_subdir,
+    )
     return 0
 
 

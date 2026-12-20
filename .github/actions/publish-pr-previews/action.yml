@@ -21,6 +21,21 @@ inputs:
     description: Workflow filename that produces pr-preview-site artifacts.
     required: false
     default: manual.yml
+  overlay-workflow:
+    description: >-
+      Optional workflow filename whose latest successful same-repository run for
+      an open pull request head commit supplies an overlay artifact (covering
+      workflow_dispatch and pull_request events).
+    required: false
+    default: ''
+  overlay-artifact:
+    description: Artifact name to download from overlay-workflow when set.
+    required: false
+    default: pr-preview-reports
+  overlay-subdir:
+    description: Target subdirectory inside each pr/<number>/ preview for the overlay artifact.
+    required: false
+    default: reports
   release-workflow:
     description: When set, restore the exact release Pages artifact instead of using main-dir.
     required: false
@@ -78,6 +93,9 @@ runs:
         MAIN_DIR: ${{ inputs.main-dir }}
         OUTPUT_DIR: ${{ inputs.output-dir }}
         PREVIEW_WORKFLOW: ${{ inputs.preview-workflow }}
+        OVERLAY_WORKFLOW: ${{ inputs.overlay-workflow }}
+        OVERLAY_ARTIFACT: ${{ inputs.overlay-artifact }}
+        OVERLAY_SUBDIR: ${{ inputs.overlay-subdir }}
         TARGET_REPO: ${{ github.repository }}
         DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         RELEASE_WORKFLOW: ${{ inputs.release-workflow }}
@@ -109,11 +127,21 @@ runs:
             exit 0
           fi
         fi
-        python3 "${ACTION_PATH}/publish_pr_previews.py" assemble \
-          --repo "${TARGET_REPO}" \
-          --workflow "${PREVIEW_WORKFLOW}" \
-          --main-dir "${MAIN_DIR}" \
-          --output-dir "${OUTPUT_DIR}"
+        assemble_args=(
+          --repo="${TARGET_REPO}"
+          --workflow="${PREVIEW_WORKFLOW}"
+          --main-dir="${MAIN_DIR}"
+          --output-dir="${OUTPUT_DIR}"
+        )
+        overlay_workflow="${OVERLAY_WORKFLOW:-}"
+        if [[ -n "${overlay_workflow//[[:space:]]/}" ]]; then
+          assemble_args+=(
+            --overlay-workflow="${overlay_workflow}"
+            --overlay-artifact="${OVERLAY_ARTIFACT:-pr-preview-reports}"
+            --overlay-subdir="${OVERLAY_SUBDIR:-reports}"
+          )
+        fi
+        python3 "${ACTION_PATH}/publish_pr_previews.py" assemble "${assemble_args[@]}"
         echo "published=true" >> "$GITHUB_OUTPUT"
     - name: Upload combined Pages artifact
       id: upload
