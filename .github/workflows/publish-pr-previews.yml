@@ -22,10 +22,15 @@ on:
         type: string
         default: pr-preview-reports
       overlay-subdir:
-        description: Target subdirectory inside each pr/<number>/ preview for the overlay artifact.
+        description: Target subdirectory inside each pr/<number>/ preview (and at the site root when overlay-default-branch is 'true') for the overlay artifact.
         required: false
         type: string
         default: reports
+      overlay-default-branch:
+        description: When 'true' and overlay-workflow is set, also place the latest successful same-repository workflow_dispatch overlay artifact from the default branch at <overlay-subdir>/ without modifying released manual files or pr/.
+        required: false
+        type: string
+        default: 'false'
       release-workflow:
         description: Use this release workflow's exact Pages artifact as main instead of rebuilding.
         required: false
@@ -107,6 +112,7 @@ jobs:
           overlay-workflow: ${{ inputs.overlay-workflow }}
           overlay-artifact: ${{ inputs.overlay-artifact }}
           overlay-subdir: ${{ inputs.overlay-subdir }}
+          overlay-default-branch: ${{ inputs.overlay-default-branch }}
           release-workflow: ${{ inputs.release-workflow }}
           release-tag: ${{ steps.release.outputs.tag }}
           release-commit: ${{ steps.release.outputs.commit }}

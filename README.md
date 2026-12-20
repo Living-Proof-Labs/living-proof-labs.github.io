@@ -190,6 +190,18 @@ Rules the pieces enforce together:
    `workflow_dispatch` overlay workflow to `on.workflow_run.workflows` must also
    allow `github.event.workflow_run.event == 'workflow_dispatch'` in their job
    condition while keeping `head_repository.full_name == github.repository`.
+   Callers can also opt in with `overlay-default-branch: 'true'` (default
+   `'false'`, requiring `overlay-workflow` and
+   `github.event.repository.default_branch`) to place the latest successful
+   same-repository `workflow_dispatch` artifact from the default branch at the
+   matching site-root path `<overlay-subdir>/` alongside the released manual
+   (parity with `pr/<number>/<overlay-subdir>/`). The released manual stays
+   untouched: `pr/`, `docs` (by itself; subdirectories such as `docs/reports`
+   are allowed if absent from the release manual), `assets/`, top-level manual
+   files, dotfiles, and any path already present in the released manual
+   (case-insensitively) are never overwritten. When no unexpired default-branch
+   artifact exists, or downloading, validating, or extracting it fails, the
+   released manual and open PR previews still publish unchanged.
 3. **One deployer lock.** Every deployment of a repository's site runs inside the
    concurrency group `repository-manual-pages` (cancel-in-progress is off) and
    assembles *main plus the current open previews* inside that lock. A release's own
