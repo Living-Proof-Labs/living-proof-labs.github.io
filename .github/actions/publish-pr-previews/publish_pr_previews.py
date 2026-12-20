@@ -3,8 +3,12 @@
 
 The site is always the *main* manual (supplied by the caller from a release) plus
 one `pr/<number>/` directory per open, same-repository pull request whose
-preview workflow succeeded for the exact current head commit. Nothing here builds
-main, and a preview can never write outside its own `pr/<number>/` directory.
+preview workflow succeeded for the exact current head commit. When explicitly
+enabled with `--overlay-default-branch`, the latest successful same-repository
+`workflow_dispatch` overlay artifact on the default branch is also placed at
+`<output-dir>/<overlay-subdir>/` without modifying existing released manual
+files or `pr/`. Nothing here builds main, and a PR preview can never write
+outside its own `pr/<number>/` directory.
 
 Subcommands:
   assemble         copy --main-dir and add previews into --output-dir
@@ -41,6 +45,35 @@ PREVIEW_ARTIFACT = "pr-preview-site"
 DEFAULT_OVERLAY_ARTIFACT = "pr-preview-reports"
 DEFAULT_OVERLAY_SUBDIR = "reports"
 OVERLAY_EVENTS = frozenset({"workflow_dispatch", "pull_request"})
+DEFAULT_BRANCH_OVERLAY_EVENT = "workflow_dispatch"
+# Kept in sync with .github/actions/build-manual/static_passthrough.py (tested in
+# tests/test_publish_pr_previews.py); duplicated because each composite action
+# executes standalone from its own github.action_path.
+RESERVED_DEFAULT_BRANCH_TOP_LEVEL = frozenset(
+    {
+        "pr",
+        "docs",
+        "assets",
+        "index.html",
+        "overview.html",
+        "commands.html",
+        "contracts.html",
+        "tasks.html",
+        "related.html",
+        "help.html",
+        "version.html",
+        "api.html",
+        "inputs.html",
+        "agents.html",
+        "license.html",
+        "404.html",
+        "build.json",
+        "search.json",
+        "sitemap.xml",
+        "sitemap.xml.gz",
+        ".nojekyll",
+    }
+)
 PAGE_SIZE = 100
 MAX_PAGES = 30
 RELEASE_TAG = re.compile(r"^v(\d+\.\d+\.\d+)$")
@@ -243,6 +276,58 @@ def validate_overlay_workflow(overlay_workflow: str) -> str:
     return workflow
 
 
+def validate_default_branch(default_branch: str) -> str:
+    """Validate and return a non-empty default branch name without surrounding whitespace."""
+    if not default_branch or default_branch != default_branch.strip() or _has_control_chars(default_branch):
+        raise ValueError(f"Invalid default branch name: {default_branch!r}")
+    return default_branch
+
+
+def validate_default_branch_overlay_subdir(subdir_rel: PurePosixPath) -> PurePosixPath:
+    """Reject reserved manual paths, pr/, and dotfiles when overlaying onto the site root."""
+    for part in subdir_rel.parts:
+        if part.startswith("."):
+            raise ValueError(
+                f"Default-branch overlay subdir must not contain hidden segments: {subdir_rel}"
+            )
+    top = subdir_rel.parts[0].lower()
+    if top == "docs" and len(subdir_rel.parts) == 1:
+        raise ValueError(
+            "Default-branch overlay subdir 'docs' collides with the reserved manual directory; "
+            "use a subdirectory such as 'docs/reports'"
+        )
+    if top != "docs" and top in RESERVED_DEFAULT_BRANCH_TOP_LEVEL:
+        raise ValueError(
+            f"Default-branch overlay subdir '{subdir_rel}' collides with reserved path '{subdir_rel.parts[0]}'"
+        )
+    return subdir_rel
+
+
+def _find_existing_case_insensitive_collision(root: Path, subdir_rel: PurePosixPath) -> Path | None:
+    """Return an existing path colliding with subdir_rel (including case mismatches), if any."""
+    if not root.exists():
+        return None
+    current = root
+    for idx, part in enumerate(subdir_rel.parts):
+        if not current.is_dir():
+            return current
+        part_lower = part.lower()
+        is_leaf = idx == len(subdir_rel.parts) - 1
+        matches = sorted(
+            (entry for entry in current.iterdir() if entry.name.lower() == part_lower),
+            key=lambda entry: entry.name,
+        )
+        if not matches:
+            return None
+        if is_leaf:
+            return matches[0]
+        exact = next((entry for entry in matches if entry.name == part), None)
+        if exact is None or exact.is_symlink() or not exact.is_dir():
+            return matches[0]
+        current = exact
+    return None
+
+
 def _check_overlay_target(pr_dir: Path, subdir_rel: PurePosixPath) -> tuple[Path, Path]:
     if pr_dir.is_symlink():
         raise ValueError(f"Refusing to modify symlinked preview directory: {pr_dir}")
@@ -260,15 +345,28 @@ def _check_overlay_target(pr_dir: Path, subdir_rel: PurePosixPath) -> tuple[Path
     return pr_root, overlay_dir
 
 
+def _cleanup_created_parents(created_parents: list[Path]) -> None:
+    for parent in reversed(created_parents):
+        try:
+            parent.rmdir()
+        except OSError:
+            break
+
+
 def replace_overlay_subdir(
     pr_dir: Path,
     subdir_rel: PurePosixPath,
     zip_bytes: bytes,
     *,
     stage_parent: Path | None = None,
+    allow_replace: bool = True,
 ) -> None:
-    """Stage overlay extraction on the same filesystem and atomically replace pr_dir/subdir_rel."""
+    """Stage overlay extraction on the same filesystem and atomically install pr_dir/subdir_rel."""
     pr_root, overlay_dir = _check_overlay_target(pr_dir, subdir_rel)
+    if not allow_replace:
+        collision = _find_existing_case_insensitive_collision(pr_root, subdir_rel)
+        if collision is not None:
+            raise ValueError(f"Refusing to overwrite existing path: {collision}")
     staging_parent = stage_parent if stage_parent is not None else pr_root.parent
 
     with tempfile.TemporaryDirectory(
@@ -277,18 +375,41 @@ def replace_overlay_subdir(
         stage_dir = Path(stage_root) / "overlay"
         extract_overlay_from_zip(zip_bytes, stage_dir)
 
-        overlay_dir.parent.mkdir(parents=True, exist_ok=True)
         _, overlay_dir = _check_overlay_target(pr_dir, subdir_rel)
+        if not allow_replace:
+            collision = _find_existing_case_insensitive_collision(pr_root, subdir_rel)
+            if collision is not None:
+                raise ValueError(f"Refusing to overwrite existing path: {collision}")
 
-        backup_dir: Path | None = None
-        if overlay_dir.exists():
-            backup_dir = Path(stage_root) / "backup"
-            os.rename(overlay_dir, backup_dir)
+        created_parents: list[Path] = []
+        current = pr_root
         try:
-            os.rename(stage_dir, overlay_dir)
+            for part in subdir_rel.parts[:-1]:
+                current = current / part
+                if not current.exists():
+                    current.mkdir()
+                    created_parents.append(current)
+
+            _, overlay_dir = _check_overlay_target(pr_dir, subdir_rel)
+            if not allow_replace:
+                collision = _find_existing_case_insensitive_collision(pr_root, subdir_rel)
+                if collision is not None:
+                    raise ValueError(f"Refusing to overwrite existing path: {collision}")
+
+            backup_dir: Path | None = None
+            if overlay_dir.exists():
+                if not allow_replace:
+                    raise ValueError(f"Refusing to overwrite existing path: {overlay_dir}")
+                backup_dir = Path(stage_root) / "backup"
+                os.rename(overlay_dir, backup_dir)
+            try:
+                os.rename(stage_dir, overlay_dir)
+            except Exception:
+                if backup_dir is not None and backup_dir.exists() and not overlay_dir.exists():
+                    os.rename(backup_dir, overlay_dir)
+                raise
         except Exception:
-            if backup_dir is not None and backup_dir.exists() and not overlay_dir.exists():
-                os.rename(backup_dir, overlay_dir)
+            _cleanup_created_parents(created_parents)
             raise
 
 
@@ -323,6 +444,59 @@ def is_trusted_overlay_run(run: dict[str, Any], repo: str, head_sha: str) -> boo
     )
 
 
+def is_trusted_default_branch_overlay_run(run: dict[str, Any], repo: str, branch: str) -> bool:
+    """A default-branch overlay run counts only for a successful same-repo workflow_dispatch on branch."""
+    head_repo = (run.get("head_repository") or {}).get("full_name")
+    head_sha = str(run.get("head_sha") or "")
+    return (
+        run.get("head_branch") == branch
+        and run.get("conclusion") == "success"
+        and run.get("event") == DEFAULT_BRANCH_OVERLAY_EVENT
+        and head_repo == repo
+        and bool(SHA.fullmatch(head_sha))
+    )
+
+
+def _is_https_url(url: str) -> bool:
+    parsed = urllib.parse.urlsplit(url)
+    return parsed.scheme == "https" and bool(parsed.netloc)
+
+
+def _find_overlay_artifact_in_runs(
+    get_json: GetJson,
+    repo: str,
+    artifact_name: str,
+    candidates: list[dict[str, Any]],
+) -> tuple[dict[str, Any], str] | None:
+    encoded_artifact = urllib.parse.quote(artifact_name, safe="")
+    seen_run_ids: set[int] = set()
+    for run in sorted(
+        candidates,
+        key=lambda r: (int(r["id"]), int(r.get("run_attempt") or 1)),
+        reverse=True,
+    ):
+        run_id = int(run["id"])
+        if run_id in seen_run_ids:
+            continue
+        seen_run_ids.add(run_id)
+        artifacts_url = (
+            f"{API}/repos/{repo}/actions/runs/{run_id}/artifacts?name={encoded_artifact}"
+        )
+        matching_artifacts = [
+            artifact
+            for artifact in paginate(get_json, artifacts_url, "artifacts")
+            if artifact.get("name") == artifact_name and artifact.get("expired") is False
+        ]
+        matching_artifacts.sort(key=lambda a: int(a.get("id") or 0), reverse=True)
+        for artifact in matching_artifacts:
+            download_url = artifact.get("archive_download_url")
+            if isinstance(download_url, str):
+                cleaned_url = download_url.strip()
+                if _is_https_url(cleaned_url):
+                    return run, cleaned_url
+    return None
+
+
 def find_preview_artifact_url(
     get_json: GetJson, repo: str, workflow: str, head_sha: str
 ) -> str | None:
@@ -349,28 +523,55 @@ def find_overlay_artifact_url(
 ) -> str | None:
     """Return the archive URL of the newest valid overlay artifact for exactly head_sha."""
     encoded_workflow = urllib.parse.quote(workflow, safe="")
-    encoded_artifact = urllib.parse.quote(artifact_name, safe="")
     runs_url = (
         f"{API}/repos/{repo}/actions/workflows/{encoded_workflow}/runs"
         f"?head_sha={head_sha}&status=success"
     )
     runs = paginate(get_json, runs_url, "workflow_runs")
     candidates = [run for run in runs if is_trusted_overlay_run(run, repo, head_sha)]
-    for run in sorted(candidates, key=lambda r: (int(r["id"]), int(r.get("run_attempt") or 1)), reverse=True):
-        artifacts_url = (
-            f"{API}/repos/{repo}/actions/runs/{int(run['id'])}/artifacts?name={encoded_artifact}"
-        )
-        matching_artifacts = [
-            artifact
-            for artifact in paginate(get_json, artifacts_url, "artifacts")
-            if artifact.get("name") == artifact_name and artifact.get("expired") is False
+    found = _find_overlay_artifact_in_runs(get_json, repo, artifact_name, candidates)
+    return found[1] if found is not None else None
+
+
+def _find_default_branch_overlay_run_and_url(
+    get_json: GetJson, repo: str, workflow: str, artifact_name: str, branch: str
+) -> tuple[dict[str, Any], str] | None:
+    """Scan default-branch workflow_dispatch runs newest-page-first and stop at the first valid artifact.
+
+    Unlike head_sha queries, default-branch run history grows without bound, so eager
+    full pagination would waste API calls and eventually hard-fail deploys past MAX_PAGES.
+    """
+    encoded_workflow = urllib.parse.quote(workflow, safe="")
+    encoded_branch = urllib.parse.quote(branch, safe="")
+    base_url = (
+        f"{API}/repos/{repo}/actions/workflows/{encoded_workflow}/runs"
+        f"?branch={encoded_branch}&event={DEFAULT_BRANCH_OVERLAY_EVENT}&status=success"
+    )
+    for page in range(1, MAX_PAGES + 1):
+        data = get_json(f"{base_url}&per_page={PAGE_SIZE}&page={page}")
+        batch = data.get("workflow_runs", [])
+        candidates = [
+            run for run in batch if is_trusted_default_branch_overlay_run(run, repo, branch)
         ]
-        matching_artifacts.sort(key=lambda a: int(a.get("id") or 0), reverse=True)
-        for artifact in matching_artifacts:
-            download_url = artifact.get("archive_download_url")
-            if isinstance(download_url, str) and download_url.strip():
-                return download_url
+        found = _find_overlay_artifact_in_runs(get_json, repo, artifact_name, candidates)
+        if found is not None:
+            return found
+        if len(batch) < PAGE_SIZE:
+            return None
+    print(
+        f"Warning: searched {MAX_PAGES * PAGE_SIZE} default-branch runs of {workflow} on {branch} "
+        f"without finding an unexpired {artifact_name} artifact; skipping default-branch overlay",
+        file=sys.stderr,
+    )
     return None
+
+
+def find_default_branch_overlay_artifact_url(
+    get_json: GetJson, repo: str, workflow: str, artifact_name: str, branch: str
+) -> str | None:
+    """Return the archive URL of the newest valid workflow_dispatch overlay artifact on branch."""
+    found = _find_default_branch_overlay_run_and_url(get_json, repo, workflow, artifact_name, branch)
+    return found[1] if found is not None else None
 
 
 def render_pr_index_html(repo: str, previews: list[dict[str, Any]]) -> str:
@@ -435,15 +636,24 @@ def assemble_site(
     overlay_workflow: str = "",
     overlay_artifact: str = DEFAULT_OVERLAY_ARTIFACT,
     overlay_subdir: str = DEFAULT_OVERLAY_SUBDIR,
+    overlay_default_branch: bool = False,
+    default_branch: str = "",
 ) -> list[dict[str, Any]]:
     """Copy main_dir unchanged into output_dir and add eligible previews under pr/<number>/."""
     check_main_dir(main_dir)
     overlay_wf = validate_overlay_workflow(overlay_workflow)
     validated_overlay_artifact = ""
     validated_overlay_subdir: PurePosixPath | None = None
+    validated_default_branch = ""
     if overlay_wf:
         validated_overlay_artifact = validate_overlay_artifact(overlay_artifact)
         validated_overlay_subdir = validate_overlay_subdir(overlay_subdir)
+    if overlay_default_branch:
+        if not overlay_wf:
+            raise ValueError("--overlay-default-branch requires --overlay-workflow")
+        validated_default_branch = validate_default_branch(default_branch)
+        assert validated_overlay_subdir is not None
+        validate_default_branch_overlay_subdir(validated_overlay_subdir)
 
     if output_dir.exists():
         shutil.rmtree(output_dir)
@@ -527,6 +737,64 @@ def assemble_site(
     pr_root = output_dir / "pr"
     pr_root.mkdir(parents=True, exist_ok=True)
     (pr_root / "index.html").write_text(render_pr_index_html(repo, published), encoding="utf-8")
+
+    if overlay_default_branch and validated_overlay_subdir is not None:
+        try:
+            _check_overlay_target(output_dir, validated_overlay_subdir)
+            collision = _find_existing_case_insensitive_collision(
+                output_dir, validated_overlay_subdir
+            )
+            if collision is not None:
+                print(
+                    f"Warning: skipping default-branch overlay: main manual already contains "
+                    f"{collision.relative_to(output_dir)}",
+                    file=sys.stderr,
+                )
+            else:
+                found = _find_default_branch_overlay_run_and_url(
+                    get_json,
+                    repo,
+                    overlay_wf,
+                    validated_overlay_artifact,
+                    validated_default_branch,
+                )
+                if found is None:
+                    print(
+                        f"Skipping default-branch overlay: no successful {overlay_wf} "
+                        f"{DEFAULT_BRANCH_OVERLAY_EVENT} artifact {validated_overlay_artifact} "
+                        f"for {validated_default_branch}",
+                        file=sys.stderr,
+                    )
+                else:
+                    overlay_run, overlay_url = found
+                    overlay_sha = str(overlay_run.get("head_sha") or "")
+                    replace_overlay_subdir(
+                        output_dir,
+                        validated_overlay_subdir,
+                        get_bytes(overlay_url),
+                        stage_parent=overlay_stage_parent,
+                        allow_replace=False,
+                    )
+                    print(
+                        f"Applied default-branch overlay {validated_overlay_artifact} from "
+                        f"{overlay_wf} ({validated_default_branch}@{overlay_sha[:7]}, "
+                        f"run {overlay_run['id']}) -> {validated_overlay_subdir}/"
+                    )
+        except (
+            urllib.error.URLError,
+            ValueError,
+            zipfile.BadZipFile,
+            zipfile.LargeZipFile,
+            tarfile.TarError,
+            zlib.error,
+            EOFError,
+            OSError,
+        ) as exc:
+            print(
+                f"Warning: failed to apply default-branch overlay for {validated_default_branch}: {exc}",
+                file=sys.stderr,
+            )
+
     return published
 
 
@@ -711,7 +979,7 @@ def main(argv: list[str] | None = None) -> int:
     assemble.add_argument(
         "--overlay-workflow",
         default="",
-        help="Optional workflow filename supplying an overlay artifact for open PR head commits",
+        help="Optional workflow filename supplying an overlay artifact for open PR head commits (and default-branch workflow_dispatch runs with --overlay-default-branch)",
     )
     assemble.add_argument(
         "--overlay-artifact",
@@ -721,7 +989,17 @@ def main(argv: list[str] | None = None) -> int:
     assemble.add_argument(
         "--overlay-subdir",
         default=DEFAULT_OVERLAY_SUBDIR,
-        help="Target subdirectory inside each pr/<number>/ preview for the overlay artifact",
+        help="Target subdirectory inside each pr/<number>/ preview (and site root with --overlay-default-branch)",
+    )
+    assemble.add_argument(
+        "--overlay-default-branch",
+        action="store_true",
+        help="Also apply the latest successful same-repository workflow_dispatch overlay from --default-branch at <output-dir>/<overlay-subdir>/",
+    )
+    assemble.add_argument(
+        "--default-branch",
+        default="",
+        help="Default branch name required when --overlay-default-branch is set",
     )
 
     release = sub.add_parser("resolve-release", help="Resolve the latest published release")
@@ -797,6 +1075,8 @@ def main(argv: list[str] | None = None) -> int:
         overlay_workflow=args.overlay_workflow,
         overlay_artifact=args.overlay_artifact,
         overlay_subdir=args.overlay_subdir,
+        overlay_default_branch=args.overlay_default_branch,
+        default_branch=args.default_branch,
     )
     return 0
 

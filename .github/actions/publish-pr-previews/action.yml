@@ -3,7 +3,9 @@ name: Assemble main manual with PR previews
 description: >-
   Copies the supplied main manual HTML directory unchanged and adds a pr/<number>/
   preview for every open same-repository pull request whose preview workflow
-  succeeded for its current head commit, then uploads the GitHub Pages artifact.
+  succeeded for its current head commit, optionally adding a default-branch
+  overlay at <overlay-subdir>/ without modifying released manual files or pr/,
+  then uploads the GitHub Pages artifact.
   The main directory must come from a release; this action never builds main.
   Call it only inside the repository's single Pages deployment lock
   (concurrency group repository-manual-pages) and deploy the result with
@@ -25,7 +27,9 @@ inputs:
     description: >-
       Optional workflow filename whose latest successful same-repository run for
       an open pull request head commit supplies an overlay artifact (covering
-      workflow_dispatch and pull_request events).
+      workflow_dispatch and pull_request events). When overlay-default-branch is
+      'true', also supplies the latest successful same-repository
+      workflow_dispatch artifact from the default branch.
     required: false
     default: ''
   overlay-artifact:
@@ -33,9 +37,20 @@ inputs:
     required: false
     default: pr-preview-reports
   overlay-subdir:
-    description: Target subdirectory inside each pr/<number>/ preview for the overlay artifact.
+    description: >-
+      Target subdirectory inside each pr/<number>/ preview for the overlay
+      artifact, and at <output-dir>/<overlay-subdir>/ when
+      overlay-default-branch is 'true'.
     required: false
     default: reports
+  overlay-default-branch:
+    description: >-
+      When 'true' and overlay-workflow is set, also place the latest successful
+      same-repository workflow_dispatch overlay artifact from the default branch
+      at <output-dir>/<overlay-subdir>/ without modifying existing released
+      manual files or pr/.
+    required: false
+    default: 'false'
   release-workflow:
     description: When set, restore the exact release Pages artifact instead of using main-dir.
     required: false
@@ -96,6 +111,7 @@ runs:
         OVERLAY_WORKFLOW: ${{ inputs.overlay-workflow }}
         OVERLAY_ARTIFACT: ${{ inputs.overlay-artifact }}
         OVERLAY_SUBDIR: ${{ inputs.overlay-subdir }}
+        OVERLAY_DEFAULT_BRANCH: ${{ inputs.overlay-default-branch }}
         TARGET_REPO: ${{ github.repository }}
         DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         RELEASE_WORKFLOW: ${{ inputs.release-workflow }}
@@ -105,6 +121,31 @@ runs:
         RELEASE_BUNDLE_WAIT_SECONDS: ${{ inputs.release-bundle-wait-seconds }}
       run: |
         set -euo pipefail
+        overlay_workflow="${OVERLAY_WORKFLOW:-}"
+        overlay_default_branch="${OVERLAY_DEFAULT_BRANCH:-}"
+        overlay_default_branch="${overlay_default_branch#"${overlay_default_branch%%[![:space:]]*}"}"
+        overlay_default_branch="${overlay_default_branch%"${overlay_default_branch##*[![:space:]]}"}"
+        if [[ -z "$overlay_default_branch" ]]; then
+          overlay_default_branch="false"
+        fi
+        case "$overlay_default_branch" in
+          true)
+            if [[ -z "${overlay_workflow//[[:space:]]/}" ]]; then
+              echo "overlay-default-branch requires overlay-workflow to be set" >&2
+              exit 1
+            fi
+            if [[ -z "${DEFAULT_BRANCH//[[:space:]]/}" ]]; then
+              echo "overlay-default-branch requires github.event.repository.default_branch to be set" >&2
+              exit 1
+            fi
+            ;;
+          false)
+            ;;
+          *)
+            echo "Invalid overlay-default-branch value: '${OVERLAY_DEFAULT_BRANCH}' (expected 'true' or 'false')" >&2
+            exit 1
+            ;;
+        esac
         if [[ -n "$RELEASE_WORKFLOW" ]]; then
           restore_args=(
             --repo "$TARGET_REPO"
@@ -133,12 +174,17 @@ runs:
           --main-dir="${MAIN_DIR}"
           --output-dir="${OUTPUT_DIR}"
         )
-        overlay_workflow="${OVERLAY_WORKFLOW:-}"
         if [[ -n "${overlay_workflow//[[:space:]]/}" ]]; then
           assemble_args+=(
             --overlay-workflow="${overlay_workflow}"
             --overlay-artifact="${OVERLAY_ARTIFACT:-pr-preview-reports}"
             --overlay-subdir="${OVERLAY_SUBDIR:-reports}"
+          )
+        fi
+        if [[ "$overlay_default_branch" == "true" ]]; then
+          assemble_args+=(
+            --overlay-default-branch
+            --default-branch="${DEFAULT_BRANCH}"
           )
         fi
         python3 "${ACTION_PATH}/publish_pr_previews.py" assemble "${assemble_args[@]}"
