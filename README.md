@@ -150,7 +150,8 @@ through the shared pieces in `.github/`:
   `preview` mode for pull requests and `release` mode for a release.
 - `.github/workflows/publish-pr-previews.yml` is the one reusable deployer for the
   preview feature, called from a thin caller workflow in each repository (it runs on
-  `workflow_run` of that repository's pull-request manual workflow).
+  `workflow_run` of that repository's pull-request manual workflow, and optionally
+  of an overlay workflow).
 - `.github/actions/publish-pr-previews` assembles a Pages site from a main manual
   plus previews; `.github/actions/resolve-latest-release` names the release to use.
 - `.github/actions/upload-pages-artifact` resolves an attempt-scoped artifact
@@ -175,6 +176,20 @@ Rules the pieces enforce together:
    heads, failed, expired or non-PR runs are skipped. Open PRs and artifacts are
    listed with full pagination; a listing that would be truncated fails the run.
    A closed PR has no preview in the next assembly, so it is dropped.
+   Callers that produce extra preview files (such as verification reports) in a
+   separate `workflow_dispatch` or `pull_request` workflow can pass
+   `overlay-workflow` (plus optional `overlay-artifact`, default
+   `pr-preview-reports`, and `overlay-subdir`, default `reports`). When a
+   successful same-repository run of `overlay-workflow` exists for an open pull
+   request's exact current head commit, its artifact (either raw files inside the
+   artifact zip or a single `pr-preview.tar` entry with no extra entries) is
+   extracted into `pr/<number>/<overlay-subdir>/`, replacing only that
+   subdirectory while leaving the rest of the preview untouched. If no matching
+   overlay run exists, or if downloading, validating, or extracting the overlay
+   fails, the base preview stays unchanged. Callers that add a
+   `workflow_dispatch` overlay workflow to `on.workflow_run.workflows` must also
+   allow `github.event.workflow_run.event == 'workflow_dispatch'` in their job
+   condition while keeping `head_repository.full_name == github.repository`.
 3. **One deployer lock.** Every deployment of a repository's site runs inside the
    concurrency group `repository-manual-pages` (cancel-in-progress is off) and
    assembles *main plus the current open previews* inside that lock. A release's own

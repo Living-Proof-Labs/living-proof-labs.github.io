@@ -9,6 +9,7 @@ import json
 import math
 import os
 import re
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -114,6 +115,14 @@ def _zip_with_preview(files: dict[str, bytes]) -> bytes:
     return out.getvalue()
 
 
+def _zip_with_files(files: dict[str, bytes]) -> bytes:
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as zf:
+        for name, data in files.items():
+            zf.writestr(name, data)
+    return out.getvalue()
+
+
 SHA_A = "a" * 40
 SHA_B = "b" * 40
 REPO = "Living-Proof-Labs/demo"
@@ -132,6 +141,8 @@ class FakeGitHub:
         self.tag_objects: dict[str, dict] = {}
         self.requests: list[str] = []
         self.run_queries: list[dict] = []
+        self.workflow_run_queries: list[tuple[str, dict]] = []
+        self.filter_artifact_name = True
 
     def get_json(self, url: str):
         self.requests.append(url)
@@ -146,16 +157,21 @@ class FakeGitHub:
 
         if path.endswith("/pulls"):
             return window(self.pulls)
-        if "/actions/workflows/" in path and path.endswith("/runs"):
+        wf_match = re.search(r"/actions/workflows/([^/]+)/runs$", path)
+        if wf_match:
+            workflow = urllib.parse.unquote(wf_match.group(1))
             # Deliberately ignore head_sha/event/status filters: the client must
             # re-check every run itself, and the query is asserted separately.
             self.run_queries.append(query)
-            return {"workflow_runs": window(self.runs), "total_count": len(self.runs)}
+            self.workflow_run_queries.append((workflow, query))
+            matching = [r for r in self.runs if r.get("_workflow", "manual.yml") == workflow]
+            return {"workflow_runs": window(matching), "total_count": len(matching)}
         match = re.search(r"/actions/runs/(\d+)/artifacts$", path)
         if match:
             items = self.artifacts.get(int(match.group(1)), [])
             name = query.get("name", [None])[0]
-            items = [a for a in items if name is None or a["name"] == name]
+            if self.filter_artifact_name:
+                items = [a for a in items if name is None or a["name"] == name]
             return {"artifacts": window(items), "total_count": len(items)}
         if path.endswith("/releases/latest"):
             if self.release is None:
@@ -189,7 +205,12 @@ class FakeGitHub:
         event: str = "pull_request",
         repo: str = REPO,
         conclusion: str = "success",
-        expired: bool = False,
+        expired: bool | None = False,
+        workflow: str = "manual.yml",
+        artifact_name: str = "pr-preview-site",
+        raw_zip: bool = False,
+        zip_bytes: bytes | None = None,
+        run_attempt: int = 1,
     ) -> None:
         self.runs.append(
             {
@@ -197,15 +218,21 @@ class FakeGitHub:
                 "head_sha": sha,
                 "event": event,
                 "conclusion": conclusion,
-                "run_attempt": 1,
+                "run_attempt": run_attempt,
                 "head_repository": {"full_name": repo},
+                "_workflow": workflow,
             }
         )
         url = f"https://artifact.example/{run_id}.zip"
         self.artifacts.setdefault(run_id, []).append(
-            {"name": "pr-preview-site", "expired": expired, "archive_download_url": url}
+            {"name": artifact_name, "expired": expired, "archive_download_url": url}
         )
-        self.zips[url] = _zip_with_preview(files)
+        if zip_bytes is not None:
+            self.zips[url] = zip_bytes
+        elif raw_zip:
+            self.zips[url] = _zip_with_files(files)
+        else:
+            self.zips[url] = _zip_with_preview(files)
 
 
 def _main_dir(tmp: str) -> Path:
@@ -897,6 +924,658 @@ class ReleaseBundleRestoreTests(unittest.TestCase):
             self.assertEqual(len(run_queries), 1)
 
 
+class OverlayTests(unittest.TestCase):
+    def test_omitting_overlay_workflow_does_not_query_any_overlay_endpoint(self) -> None:
+        api = FakeGitHub()
+        api.add_pr(7, SHA_A)
+        api.add_preview(10, SHA_A, {"index.html": b"docs"})
+        with tempfile.TemporaryDirectory() as tmp:
+            main = _main_dir(tmp)
+            out = Path(tmp) / "site"
+            published = publish_pr_previews.assemble_site(
+                REPO, "manual.yml", main, out, api.get_json, api.get_bytes
+            )
+            self.assertEqual([p["number"] for p in published], [7])
+            self.assertEqual([wf for wf, _ in api.workflow_run_queries], ["manual.yml"])
+
+    def test_workflow_dispatch_overlay_replaces_only_target_subdir(self) -> None:
+        api = FakeGitHub()
+        api.add_pr(7, SHA_A)
+        api.add_preview(
+            10,
+            SHA_A,
+            {
+                "index.html": b"<h1>PR #7 manual</h1>",
+                "assets/app.js": b"console.log('ok')",
+                "reports/old.html": b"stale report",
+            },
+        )
+        api.add_preview(
+            20,
+            SHA_A,
+            {
+                "index.html": b"<h1>Reports</h1>",
+                "walk-hallway/index.html": b"PASS",
+            },
+            event="workflow_dispatch",
+            workflow="scenarios.yml",
+            artifact_name="pr-preview-reports",
+            raw_zip=True,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            main = _main_dir(tmp)
+            out = Path(tmp) / "site"
+            published = publish_pr_previews.assemble_site(
+                REPO,
+                "manual.yml",
+                main,
+                out,
+                api.get_json,
+                api.get_bytes,
+                overlay_workflow="scenarios.yml",
+            )
+            self.assertEqual([p["number"] for p in published], [7])
+            self.assertEqual((out / "index.html").read_bytes(), b"<h1>release 1.2.3</h1>")
+            self.assertEqual((out / "pr" / "7" / "index.html").read_bytes(), b"<h1>PR #7 manual</h1>")
+            self.assertEqual((out / "pr" / "7" / "assets" / "app.js").read_bytes(), b"console.log('ok')")
+            self.assertFalse((out / "pr" / "7" / "reports" / "old.html").exists())
+            self.assertEqual((out / "pr" / "7" / "reports" / "index.html").read_bytes(), b"<h1>Reports</h1>")
+            self.assertEqual(
+                (out / "pr" / "7" / "reports" / "walk-hallway" / "index.html").read_bytes(),
+                b"PASS",
+            )
+
+        overlay_queries = [q for wf, q in api.workflow_run_queries if wf == "scenarios.yml"]
+        self.assertEqual(len(overlay_queries), 1)
+        self.assertEqual(overlay_queries[0].get("head_sha"), [SHA_A])
+        self.assertEqual(overlay_queries[0].get("status"), ["success"])
+        self.assertNotIn("event", overlay_queries[0])
+
+    def test_pull_request_wrapped_tar_overlay_and_custom_nested_subdir(self) -> None:
+        api = FakeGitHub()
+        api.add_pr(8, SHA_A)
+        api.add_preview(10, SHA_A, {"index.html": b"manual"})
+        api.add_preview(
+            21,
+            SHA_A,
+            {"index.html": b"wrapped tar report"},
+            event="pull_request",
+            workflow="scenarios.yml",
+            artifact_name="custom-reports",
+            raw_zip=False,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "site"
+            publish_pr_previews.assemble_site(
+                REPO,
+                "manual.yml",
+                _main_dir(tmp),
+                out,
+                api.get_json,
+                api.get_bytes,
+                overlay_workflow="scenarios.yml",
+                overlay_artifact="custom-reports",
+                overlay_subdir="nested/reports/",
+            )
+            self.assertEqual(
+                (out / "pr" / "8" / "nested" / "reports" / "index.html").read_bytes(),
+                b"wrapped tar report",
+            )
+            self.assertEqual((out / "pr" / "8" / "index.html").read_bytes(), b"manual")
+
+    def test_overlay_absent_keeps_base_pr_preview_unchanged(self) -> None:
+        api = FakeGitHub()
+        api.add_pr(7, SHA_A)
+        api.add_preview(10, SHA_A, {"index.html": b"manual", "reports/base.html": b"base"})
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "site"
+            published = publish_pr_previews.assemble_site(
+                REPO,
+                "manual.yml",
+                _main_dir(tmp),
+                out,
+                api.get_json,
+                api.get_bytes,
+                overlay_workflow="scenarios.yml",
+            )
+            self.assertEqual([p["number"] for p in published], [7])
+            self.assertEqual((out / "pr" / "7" / "index.html").read_bytes(), b"manual")
+            self.assertEqual((out / "pr" / "7" / "reports" / "base.html").read_bytes(), b"base")
+
+    def test_overlay_ignores_stale_untrusted_failed_and_expired_runs(self) -> None:
+        api = FakeGitHub()
+        api.add_pr(5, SHA_A)
+        api.add_preview(10, SHA_A, {"index.html": b"manual", "reports/base.html": b"keep"})
+        api.add_preview(
+            20, SHA_A, {"index.html": b"failed"}, event="workflow_dispatch",
+            workflow="scenarios.yml", artifact_name="pr-preview-reports",
+            conclusion="failure", raw_zip=True,
+        )
+        api.add_preview(
+            21, SHA_A, {"index.html": b"target"}, event="pull_request_target",
+            workflow="scenarios.yml", artifact_name="pr-preview-reports", raw_zip=True,
+        )
+        api.add_preview(
+            22, SHA_A, {"index.html": b"push"}, event="push",
+            workflow="scenarios.yml", artifact_name="pr-preview-reports", raw_zip=True,
+        )
+        api.add_preview(
+            23, SHA_A, {"index.html": b"fork"}, event="workflow_dispatch",
+            workflow="scenarios.yml", artifact_name="pr-preview-reports",
+            repo="someone/fork", raw_zip=True,
+        )
+        api.add_preview(
+            24, SHA_B, {"index.html": b"stale sha"}, event="workflow_dispatch",
+            workflow="scenarios.yml", artifact_name="pr-preview-reports", raw_zip=True,
+        )
+        api.add_preview(
+            25, SHA_A, {"index.html": b"expired"}, event="workflow_dispatch",
+            workflow="scenarios.yml", artifact_name="pr-preview-reports",
+            expired=True, raw_zip=True,
+        )
+        api.add_preview(
+            26, SHA_A, {"index.html": b"unknown expired"}, event="workflow_dispatch",
+            workflow="scenarios.yml", artifact_name="pr-preview-reports",
+            expired=None, raw_zip=True,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "site"
+            published = publish_pr_previews.assemble_site(
+                REPO, "manual.yml", _main_dir(tmp), out, api.get_json, api.get_bytes,
+                overlay_workflow="scenarios.yml",
+            )
+            self.assertEqual([p["number"] for p in published], [5])
+            self.assertEqual((out / "pr" / "5" / "reports" / "base.html").read_bytes(), b"keep")
+            self.assertFalse((out / "pr" / "5" / "reports" / "index.html").exists())
+
+    def test_overlay_picks_newest_non_expired_run_across_pages(self) -> None:
+        api = FakeGitHub()
+        api.add_pr(5, SHA_A)
+        api.add_preview(1000, SHA_A, {"index.html": b"manual"})
+        for run_id in range(1, 101):
+            api.add_preview(
+                run_id, SHA_A, {"index.html": b"untrusted"}, event="pull_request_target",
+                workflow="scenarios.yml", artifact_name="pr-preview-reports", raw_zip=True,
+            )
+        api.add_preview(
+            200, SHA_A, {"index.html": b"older valid"}, event="workflow_dispatch",
+            workflow="scenarios.yml", artifact_name="pr-preview-reports", raw_zip=True,
+        )
+        api.add_preview(
+            201, SHA_A, {"index.html": b"newer valid"}, event="workflow_dispatch",
+            workflow="scenarios.yml", artifact_name="pr-preview-reports", raw_zip=True,
+        )
+        api.add_preview(
+            202, SHA_A, {"index.html": b"newest expired"}, event="workflow_dispatch",
+            workflow="scenarios.yml", artifact_name="pr-preview-reports",
+            expired=True, raw_zip=True,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "site"
+            publish_pr_previews.assemble_site(
+                REPO, "manual.yml", _main_dir(tmp), out, api.get_json, api.get_bytes,
+                overlay_workflow="scenarios.yml",
+            )
+            self.assertEqual(
+                (out / "pr" / "5" / "reports" / "index.html").read_bytes(),
+                b"newer valid",
+            )
+
+    def test_overlay_is_skipped_when_base_pr_preview_is_missing(self) -> None:
+        api = FakeGitHub()
+        api.add_pr(9, SHA_A)
+        api.add_preview(
+            30, SHA_A, {"index.html": b"orphan overlay"}, event="workflow_dispatch",
+            workflow="scenarios.yml", artifact_name="pr-preview-reports", raw_zip=True,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "site"
+            published = publish_pr_previews.assemble_site(
+                REPO, "manual.yml", _main_dir(tmp), out, api.get_json, api.get_bytes,
+                overlay_workflow="scenarios.yml",
+            )
+            self.assertEqual(published, [])
+            self.assertFalse((out / "pr" / "9").exists())
+            self.assertEqual([wf for wf, _ in api.workflow_run_queries], ["manual.yml"])
+
+    def test_overlay_validation_and_path_safety(self) -> None:
+        for bad_subdir in (
+            "",
+            ".",
+            "..",
+            "/reports",
+            "reports/../escape",
+            "reports//nested",
+            "./reports",
+            "reports/.",
+            "reports\\sub",
+            " reports",
+            "reports ",
+            "C:/reports",
+            "C:reports",
+            "reports\x00x",
+            "reports\nx",
+            "reports\rx",
+            "reports\tx",
+        ):
+            with self.subTest(bad_subdir=bad_subdir):
+                with self.assertRaises(ValueError):
+                    publish_pr_previews.validate_overlay_subdir(bad_subdir)
+
+        for bad_artifact in ("", "   ", "bad\nname", "bad\rname", "bad\tname", "bad\x00name"):
+            with self.subTest(bad_artifact=bad_artifact):
+                with self.assertRaises(ValueError):
+                    publish_pr_previews.validate_overlay_artifact(bad_artifact)
+
+        for bad_workflow in ("bad\nwf.yml", "bad\rwf.yml", "bad\twf.yml", "bad\x00wf.yml"):
+            with self.subTest(bad_workflow=bad_workflow):
+                with self.assertRaises(ValueError):
+                    publish_pr_previews.validate_overlay_workflow(bad_workflow)
+
+        api = FakeGitHub()
+        with tempfile.TemporaryDirectory() as tmp:
+            main = _main_dir(tmp)
+            out = Path(tmp) / "site"
+            with self.assertRaises(ValueError):
+                publish_pr_previews.assemble_site(
+                    REPO, "manual.yml", main, out, api.get_json, api.get_bytes,
+                    overlay_workflow="scenarios.yml", overlay_subdir="../escape",
+                )
+            self.assertFalse(out.exists())
+            self.assertEqual(api.requests, [])
+
+            with self.assertRaises(ValueError):
+                publish_pr_previews.assemble_site(
+                    REPO, "manual.yml", main, out, api.get_json, api.get_bytes,
+                    overlay_workflow="scenarios\n.yml",
+                )
+            self.assertFalse(out.exists())
+            self.assertEqual(api.requests, [])
+
+    def test_multi_pr_isolation_with_mixed_overlay_states(self) -> None:
+        sha_c = "c" * 40
+        api = FakeGitHub()
+        api.add_pr(7, SHA_A)
+        api.add_pr(8, SHA_B)
+        api.add_pr(9, sha_c)
+        api.add_preview(101, SHA_A, {"index.html": b"m7", "reports/base.html": b"old7"})
+        api.add_preview(102, SHA_B, {"index.html": b"m8", "reports/base.html": b"keep8"})
+        api.add_preview(103, sha_c, {"index.html": b"m9", "reports/base.html": b"keep9"})
+        api.add_preview(
+            201, SHA_A, {"index.html": b"r7"}, event="workflow_dispatch",
+            workflow="scenarios.yml", artifact_name="pr-preview-reports", raw_zip=True,
+        )
+        api.add_preview(
+            203, sha_c, {}, event="workflow_dispatch",
+            workflow="scenarios.yml", artifact_name="pr-preview-reports",
+            zip_bytes=_zip_with_files({"../escape.html": b"bad"}),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "site"
+            published = publish_pr_previews.assemble_site(
+                REPO, "manual.yml", _main_dir(tmp), out, api.get_json, api.get_bytes,
+                overlay_workflow="scenarios.yml",
+            )
+            self.assertEqual([p["number"] for p in published], [7, 8, 9])
+            self.assertEqual((out / "pr" / "7" / "reports" / "index.html").read_bytes(), b"r7")
+            self.assertFalse((out / "pr" / "7" / "reports" / "base.html").exists())
+            self.assertEqual((out / "pr" / "8" / "reports" / "base.html").read_bytes(), b"keep8")
+            self.assertFalse((out / "pr" / "8" / "reports" / "index.html").exists())
+            self.assertEqual((out / "pr" / "9" / "reports" / "base.html").read_bytes(), b"keep9")
+            self.assertFalse((out / "pr" / "9" / "escape.html").exists())
+
+    def test_artifact_pagination_client_name_filter_and_tie_breaking(self) -> None:
+        api = FakeGitHub()
+        api.filter_artifact_name = False
+        api.add_pr(5, SHA_A)
+        api.add_preview(10, SHA_A, {"index.html": b"manual"})
+        # Same run_id, higher run_attempt wins.
+        api.runs.append(
+            {
+                "id": 50, "run_attempt": 1, "head_sha": SHA_A,
+                "event": "workflow_dispatch", "conclusion": "success",
+                "head_repository": {"full_name": REPO}, "_workflow": "scenarios.yml",
+            }
+        )
+        api.runs.append(
+            {
+                "id": 50, "run_attempt": 2, "head_sha": SHA_A,
+                "event": "workflow_dispatch", "conclusion": "success",
+                "head_repository": {"full_name": REPO}, "_workflow": "scenarios.yml",
+            }
+        )
+        # >100 unrelated artifacts before the real ones, plus duplicate non-expired
+        # artifacts where highest id wins and missing URL is skipped.
+        artifacts_50 = [
+            {
+                "id": idx, "name": "other-artifact", "expired": False,
+                "archive_download_url": "https://artifact.example/wrong.zip",
+            }
+            for idx in range(1, 102)
+        ]
+        artifacts_50.extend([
+            {
+                "id": 200, "name": "pr-preview-reports", "expired": False,
+                "archive_download_url": "https://artifact.example/older-id.zip",
+            },
+            {
+                "id": 250, "name": "pr-preview-reports", "expired": False,
+                "archive_download_url": "https://artifact.example/newer-id.zip",
+            },
+            {
+                "id": 300, "name": "pr-preview-reports", "expired": False,
+                "archive_download_url": None,
+            },
+        ])
+        api.artifacts[50] = artifacts_50
+        api.zips["https://artifact.example/older-id.zip"] = _zip_with_files({"index.html": b"older"})
+        api.zips["https://artifact.example/newer-id.zip"] = _zip_with_files({"index.html": b"newer"})
+        api.zips["https://artifact.example/wrong.zip"] = _zip_with_files({"index.html": b"wrong"})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "site"
+            publish_pr_previews.assemble_site(
+                REPO, "manual.yml", _main_dir(tmp), out, api.get_json, api.get_bytes,
+                overlay_workflow="scenarios.yml",
+            )
+            self.assertEqual((out / "pr" / "5" / "reports" / "index.html").read_bytes(), b"newer")
+
+        # Directly assert run_attempt=2 is selected before run_attempt=1.
+        api_attempt = FakeGitHub()
+        api_attempt.add_pr(6, SHA_A)
+        api_attempt.add_preview(11, SHA_A, {"index.html": b"manual"})
+        api_attempt.runs.extend([
+            {
+                "id": 60, "run_attempt": 1, "head_sha": SHA_A,
+                "event": "workflow_dispatch", "conclusion": "success",
+                "head_repository": {"full_name": REPO}, "_workflow": "scenarios.yml",
+            },
+            {
+                "id": 60, "run_attempt": 2, "head_sha": SHA_A,
+                "event": "workflow_dispatch", "conclusion": "success",
+                "head_repository": {"full_name": REPO}, "_workflow": "scenarios.yml",
+            },
+        ])
+        api_attempt.artifacts[60] = [
+            {
+                "id": 10, "name": "pr-preview-reports", "expired": False,
+                "archive_download_url": "https://artifact.example/attempt-ok.zip",
+            }
+        ]
+        url = publish_pr_previews.find_overlay_artifact_url(
+            api_attempt.get_json, REPO, "scenarios.yml", "pr-preview-reports", SHA_A
+        )
+        self.assertEqual(url, "https://artifact.example/attempt-ok.zip")
+
+    def test_safe_extract_zip_bytes_rejects_traversal_symlinks_and_special_entries(self) -> None:
+        def make_zip(entries: list[tuple[str, bytes, int]]) -> bytes:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                for name, data, mode in entries:
+                    info = zipfile.ZipInfo(name)
+                    info.external_attr = mode << 16
+                    zf.writestr(info, data)
+            return buf.getvalue()
+
+        cases = [
+            ("traversal", [("../escape.html", b"bad", stat.S_IFREG | 0o644)]),
+            ("absolute", [("/etc/passwd", b"bad", stat.S_IFREG | 0o644)]),
+            ("backslash", [("a\\..\\escape.html", b"bad", stat.S_IFREG | 0o644)]),
+            ("drive", [("C:/evil.html", b"bad", stat.S_IFREG | 0o644)]),
+            ("dot_file", [(".", b"bad", stat.S_IFREG | 0o644)]),
+            ("symlink", [("link", b"/etc/passwd", stat.S_IFLNK | 0o777)]),
+            ("fifo", [("pipe", b"", stat.S_IFIFO | 0o644)]),
+        ]
+        for label, entries in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    with self.assertRaises(ValueError):
+                        publish_pr_previews.safe_extract_zip_bytes(make_zip(entries), Path(tmp))
+
+    def test_wrapped_tar_overlay_and_corrupt_streams_preserve_base_preview(self) -> None:
+        import gzip
+
+        def wrap_tar(tar_bytes: bytes, mode: int = stat.S_IFREG | 0o644) -> bytes:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                info = zipfile.ZipInfo("pr-preview.tar")
+                info.external_attr = mode << 16
+                zf.writestr(info, tar_bytes)
+            return buf.getvalue()
+
+        # Build a deflated zip with a corrupted compressed payload to trigger zlib.error.
+        corrupt_deflate = bytearray()
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("index.html", b"hello world " * 50)
+        corrupt_deflate.extend(buf.getvalue())
+        marker = corrupt_deflate.find(b"index.html")
+        self.assertGreater(marker, 0)
+        data_offset = marker + len(b"index.html")
+        corrupt_deflate[data_offset] ^= 0xFF
+        corrupt_deflate[data_offset + 1] ^= 0xFF
+
+        full_gz_tar = gzip.compress(
+            _make_tar_bytes([("index.html", b"ok payload " * 100, None, None)])
+        )
+        truncated_gz_tar = full_gz_tar[: len(full_gz_tar) // 2]
+
+        bad_cases = [
+            ("tar_traversal", wrap_tar(_make_tar_bytes([("../escape.html", b"bad", None, None)]))),
+            ("tar_symlink", wrap_tar(_make_tar_bytes([("link", None, tarfile.SYMTYPE, "/etc/passwd")]))),
+            ("tar_backslash", wrap_tar(_make_tar_bytes([("a\\..\\bad.html", b"bad", None, None)]))),
+            ("tar_drive", wrap_tar(_make_tar_bytes([("C:/evil.html", b"bad", None, None)]))),
+            ("tar_dot_file", wrap_tar(_make_tar_bytes([(".", b"bad", None, None)]))),
+            ("tar_fifo_entry", wrap_tar(b"", mode=stat.S_IFIFO | 0o644)),
+            ("tar_empty", wrap_tar(_make_tar_bytes([]))),
+            ("tar_truncated_gzip", wrap_tar(truncated_gz_tar)),
+            ("zip_corrupt_deflate", bytes(corrupt_deflate)),
+        ]
+        for label, bad_bytes in bad_cases:
+            with self.subTest(case=label):
+                api = FakeGitHub()
+                api.add_pr(7, SHA_A)
+                api.add_preview(10, SHA_A, {"index.html": b"manual", "reports/base.html": b"keep"})
+                api.add_preview(
+                    20, SHA_A, {}, event="workflow_dispatch", workflow="scenarios.yml",
+                    artifact_name="pr-preview-reports", zip_bytes=bad_bytes,
+                )
+                with tempfile.TemporaryDirectory() as tmp:
+                    out = Path(tmp) / "site"
+                    published = publish_pr_previews.assemble_site(
+                        REPO, "manual.yml", _main_dir(tmp), out, api.get_json, api.get_bytes,
+                        overlay_workflow="scenarios.yml",
+                    )
+                    self.assertEqual([p["number"] for p in published], [7])
+                    self.assertEqual((out / "pr" / "7" / "index.html").read_bytes(), b"manual")
+                    self.assertEqual((out / "pr" / "7" / "reports" / "base.html").read_bytes(), b"keep")
+
+    def test_bad_overlay_archive_or_download_error_preserves_base_preview(self) -> None:
+        symlink_zip = io.BytesIO()
+        with zipfile.ZipFile(symlink_zip, "w") as zf:
+            info = zipfile.ZipInfo("link")
+            info.external_attr = (stat.S_IFLNK | 0o777) << 16
+            zf.writestr(info, b"/etc/passwd")
+
+        bad_cases = [
+            ("traversal", _zip_with_files({"../escape.html": b"bad"})),
+            ("symlink", symlink_zip.getvalue()),
+            ("empty_zip", _zip_with_files({})),
+            ("corrupt_zip", b"not a zip archive"),
+        ]
+        for label, bad_bytes in bad_cases:
+            with self.subTest(case=label):
+                api = FakeGitHub()
+                api.add_pr(7, SHA_A)
+                api.add_preview(10, SHA_A, {"index.html": b"manual", "reports/base.html": b"keep"})
+                api.add_preview(
+                    20, SHA_A, {}, event="workflow_dispatch", workflow="scenarios.yml",
+                    artifact_name="pr-preview-reports", zip_bytes=bad_bytes,
+                )
+                with tempfile.TemporaryDirectory() as tmp:
+                    out = Path(tmp) / "site"
+                    published = publish_pr_previews.assemble_site(
+                        REPO, "manual.yml", _main_dir(tmp), out, api.get_json, api.get_bytes,
+                        overlay_workflow="scenarios.yml",
+                    )
+                    self.assertEqual([p["number"] for p in published], [7])
+                    self.assertEqual((out / "pr" / "7" / "index.html").read_bytes(), b"manual")
+                    self.assertEqual((out / "pr" / "7" / "reports" / "base.html").read_bytes(), b"keep")
+                    self.assertFalse((out / "pr" / "7" / "escape.html").exists())
+                    self.assertFalse((out / "escape.html").exists())
+
+        api_err = FakeGitHub()
+        api_err.add_pr(7, SHA_A)
+        api_err.add_preview(10, SHA_A, {"index.html": b"manual", "reports/base.html": b"keep"})
+        api_err.add_preview(
+            20, SHA_A, {"index.html": b"unreachable"}, event="workflow_dispatch",
+            workflow="scenarios.yml", artifact_name="pr-preview-reports", raw_zip=True,
+        )
+        orig_get_bytes = api_err.get_bytes
+
+        def fail_overlay_download(url: str) -> bytes:
+            if url.endswith("/20.zip"):
+                raise urllib.error.URLError("transient failure")
+            return orig_get_bytes(url)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "site"
+            published = publish_pr_previews.assemble_site(
+                REPO, "manual.yml", _main_dir(tmp), out, api_err.get_json, fail_overlay_download,
+                overlay_workflow="scenarios.yml",
+            )
+            self.assertEqual([p["number"] for p in published], [7])
+            self.assertEqual((out / "pr" / "7" / "reports" / "base.html").read_bytes(), b"keep")
+
+    def test_replace_overlay_subdir_refuses_symlinks_non_dirs_and_rolls_back(self) -> None:
+        overlay_zip = _zip_with_files({"index.html": b"new"})
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            outside = root / "outside"
+            outside.mkdir()
+            (outside / "keep.txt").write_bytes(b"untouched")
+
+            pr_root_sym = root / "pr_root_sym"
+            pr_root_sym.symlink_to(outside)
+            with self.assertRaises(ValueError):
+                publish_pr_previews.replace_overlay_subdir(
+                    pr_root_sym, publish_pr_previews.validate_overlay_subdir("reports"), overlay_zip
+                )
+            self.assertFalse((outside / "reports").exists())
+
+            pr_sym = root / "pr_sym"
+            pr_sym.mkdir()
+            (pr_sym / "reports").symlink_to(outside)
+            with self.assertRaises(ValueError):
+                publish_pr_previews.replace_overlay_subdir(
+                    pr_sym, publish_pr_previews.validate_overlay_subdir("reports"), overlay_zip
+                )
+            self.assertEqual((outside / "keep.txt").read_bytes(), b"untouched")
+
+            pr_parent_sym = root / "pr_parent_sym"
+            pr_parent_sym.mkdir()
+            (pr_parent_sym / "nested").symlink_to(outside)
+            with self.assertRaises(ValueError):
+                publish_pr_previews.replace_overlay_subdir(
+                    pr_parent_sym,
+                    publish_pr_previews.validate_overlay_subdir("nested/reports"),
+                    overlay_zip,
+                )
+            self.assertFalse((outside / "reports").exists())
+
+            pr_parent_file = root / "pr_parent_file"
+            pr_parent_file.mkdir()
+            (pr_parent_file / "nested").write_bytes(b"file parent")
+            with self.assertRaises(ValueError):
+                publish_pr_previews.replace_overlay_subdir(
+                    pr_parent_file,
+                    publish_pr_previews.validate_overlay_subdir("nested/reports"),
+                    overlay_zip,
+                )
+            self.assertEqual((pr_parent_file / "nested").read_bytes(), b"file parent")
+
+            pr_file = root / "pr_file"
+            pr_file.mkdir()
+            (pr_file / "reports").write_bytes(b"regular file")
+            with self.assertRaises(ValueError):
+                publish_pr_previews.replace_overlay_subdir(
+                    pr_file, publish_pr_previews.validate_overlay_subdir("reports"), overlay_zip
+                )
+            self.assertEqual((pr_file / "reports").read_bytes(), b"regular file")
+
+            # Sibling files in nested parent stay intact when replacing nested/reports.
+            pr_nested = root / "pr_nested"
+            (pr_nested / "nested" / "reports").mkdir(parents=True)
+            (pr_nested / "nested" / "keep.html").write_bytes(b"sibling")
+            (pr_nested / "nested" / "reports" / "old.html").write_bytes(b"old")
+            stage_parent = root / "stage-parent"
+            stage_parent.mkdir()
+            publish_pr_previews.replace_overlay_subdir(
+                pr_nested,
+                publish_pr_previews.validate_overlay_subdir("nested/reports"),
+                overlay_zip,
+                stage_parent=stage_parent,
+            )
+            self.assertEqual((pr_nested / "nested" / "keep.html").read_bytes(), b"sibling")
+            self.assertFalse((pr_nested / "nested" / "reports" / "old.html").exists())
+            self.assertEqual((pr_nested / "nested" / "reports" / "index.html").read_bytes(), b"new")
+            self.assertEqual(list(stage_parent.iterdir()), [])
+
+            # Simulated failure on the second os.rename restores the original overlay atomically.
+            (pr_nested / "nested" / "reports" / "before.html").write_bytes(b"original")
+            real_rename = os.rename
+            calls = [0]
+
+            def fail_second_rename(src, dst):
+                calls[0] += 1
+                if calls[0] == 2:
+                    raise OSError("simulated rename failure")
+                return real_rename(src, dst)
+
+            with mock.patch.object(os, "rename", side_effect=fail_second_rename):
+                with self.assertRaises(OSError):
+                    publish_pr_previews.replace_overlay_subdir(
+                        pr_nested,
+                        publish_pr_previews.validate_overlay_subdir("nested/reports"),
+                        overlay_zip,
+                        stage_parent=stage_parent,
+                    )
+            self.assertEqual((pr_nested / "nested" / "reports" / "before.html").read_bytes(), b"original")
+            self.assertEqual(list(stage_parent.iterdir()), [])
+
+    def test_cli_assemble_forwards_overlay_flags(self) -> None:
+        api = FakeGitHub()
+        api.add_pr(7, SHA_A)
+        api.add_preview(10, SHA_A, {"index.html": b"manual"})
+        api.add_preview(
+            20, SHA_A, {"index.html": b"cli report"}, event="workflow_dispatch",
+            workflow="scenarios.yml", artifact_name="custom-artifact", raw_zip=True,
+        )
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok"}),
+            mock.patch.object(
+                publish_pr_previews, "make_client", return_value=(api.get_json, api.get_bytes)
+            ),
+        ):
+            out = Path(tmp) / "site"
+            rc = publish_pr_previews.main([
+                "assemble",
+                "--repo", REPO,
+                "--workflow", "manual.yml",
+                "--main-dir", str(_main_dir(tmp)),
+                "--output-dir", str(out),
+                "--overlay-workflow", "scenarios.yml",
+                "--overlay-artifact", "custom-artifact",
+                "--overlay-subdir", "custom-reports",
+            ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                (out / "pr" / "7" / "custom-reports" / "index.html").read_bytes(),
+                b"cli report",
+            )
+
+
 class PublishPrPreviewsContractTests(unittest.TestCase):
     def test_action_and_workflow_handle_missing_bundle_and_settle_artifact_readback(self) -> None:
         root = Path(__file__).resolve().parents[1]
@@ -904,12 +1583,18 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
         workflow = yaml.safe_load((root / ".github/workflows/publish-pr-previews.yml").read_text())
 
         for key in (
+            "overlay-workflow",
+            "overlay-artifact",
+            "overlay-subdir",
             "allow-missing-release-bundle",
             "release-bundle-wait-seconds",
             "artifact-name",
             "include-hidden-files",
         ):
             self.assertIn(key, action["inputs"])
+        self.assertEqual(action["inputs"]["overlay-workflow"]["default"], "")
+        self.assertEqual(action["inputs"]["overlay-artifact"]["default"], "pr-preview-reports")
+        self.assertEqual(action["inputs"]["overlay-subdir"]["default"], "reports")
         self.assertEqual(action["inputs"]["allow-missing-release-bundle"]["default"], "false")
         self.assertEqual(
             action["inputs"]["artifact-name"]["default"],
@@ -917,6 +1602,11 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
         )
         self.assertEqual(action["outputs"]["published"]["value"], "${{ steps.assemble.outputs.published }}")
         self.assertEqual(action["outputs"]["artifact-id"]["value"], "${{ steps.upload.outputs.artifact_id }}")
+
+        wf_inputs = (workflow.get("on") or workflow[True])["workflow_call"]["inputs"]
+        self.assertEqual(wf_inputs["overlay-workflow"]["default"], "")
+        self.assertEqual(wf_inputs["overlay-artifact"]["default"], "pr-preview-reports")
+        self.assertEqual(wf_inputs["overlay-subdir"]["default"], "reports")
 
         steps = action["runs"]["steps"]
         upload_idx = next(i for i, s in enumerate(steps) if s.get("id") == "upload")
@@ -936,6 +1626,9 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
         publish_steps = workflow["jobs"]["publish"]["steps"]
         assemble_step = next(s for s in publish_steps if s.get("id") == "assemble")
         self.assertEqual(assemble_step["with"]["allow-missing-release-bundle"], "true")
+        self.assertEqual(assemble_step["with"]["overlay-workflow"], "${{ inputs.overlay-workflow }}")
+        self.assertEqual(assemble_step["with"]["overlay-artifact"], "${{ inputs.overlay-artifact }}")
+        self.assertEqual(assemble_step["with"]["overlay-subdir"], "${{ inputs.overlay-subdir }}")
         deploy_step = next(s for s in publish_steps if s.get("id") == "deployment")
         self.assertIn("steps.assemble.outputs.published == 'true'", deploy_step["if"])
         release_idx = next(i for i, s in enumerate(publish_steps) if s.get("id") == "release")
@@ -952,7 +1645,7 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
             stub_dir = tmp_dir / "action"
             stub_dir.mkdir()
             (stub_dir / "publish_pr_previews.py").write_text(
-                "import os, sys\n"
+                "import json, os, sys\n"
                 "from pathlib import Path\n"
                 "cmd = sys.argv[1]\n"
                 "if cmd == 'restore-release':\n"
@@ -963,12 +1656,16 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
                 "elif cmd == 'assemble':\n"
                 "    if os.environ.get('STUB_ASSEMBLE_SHOULD_FAIL'):\n"
                 "        raise SystemExit(2)\n"
-                "    Path(sys.argv[sys.argv.index('--output-dir') + 1]).mkdir(parents=True, exist_ok=True)\n",
+                "    if os.environ.get('STUB_ARGS_FILE'):\n"
+                "        Path(os.environ['STUB_ARGS_FILE']).write_text(json.dumps(sys.argv[1:]))\n"
+                "    out = next(a.split('=', 1)[1] for a in sys.argv if a.startswith('--output-dir='))\n"
+                "    Path(out).mkdir(parents=True, exist_ok=True)\n",
                 encoding="utf-8",
             )
             for stub_restored, expected_published in (("false", "published=false\n"), ("true", "published=true\n")):
                 out_file = tmp_dir / f"out-{stub_restored}.txt"
                 out_file.write_text("", encoding="utf-8")
+                args_file = tmp_dir / f"args-{stub_restored}.json"
                 env = {
                     **os.environ,
                     "GITHUB_OUTPUT": str(out_file),
@@ -985,11 +1682,79 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
                     "ALLOW_MISSING_RELEASE_BUNDLE": "true",
                     "RELEASE_BUNDLE_WAIT_SECONDS": "120",
                     "STUB_RESTORED": stub_restored,
+                    "STUB_ARGS_FILE": str(args_file),
                     **({"STUB_ASSEMBLE_SHOULD_FAIL": "1"} if stub_restored == "false" else {}),
                 }
                 proc = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, check=False)
                 self.assertEqual(proc.returncode, 0, msg=proc.stderr)
                 self.assertEqual(out_file.read_text(encoding="utf-8"), expected_published)
+                if stub_restored == "true":
+                    self.assertFalse(
+                        any(a.startswith("--overlay-workflow") for a in json.loads(args_file.read_text(encoding="utf-8")))
+                    )
+
+            for label, ov_wf, ov_art, ov_sub, expected_tail in (
+                ("whitespace_skipped", "   \t ", "", "", None),
+                (
+                    "defaults",
+                    "scenarios.yml",
+                    "",
+                    "",
+                    [
+                        "--overlay-workflow=scenarios.yml",
+                        "--overlay-artifact=pr-preview-reports",
+                        "--overlay-subdir=reports",
+                    ],
+                ),
+                (
+                    "custom",
+                    "scenarios.yml",
+                    "my-reports",
+                    "verify/reports",
+                    [
+                        "--overlay-workflow=scenarios.yml",
+                        "--overlay-artifact=my-reports",
+                        "--overlay-subdir=verify/reports",
+                    ],
+                ),
+            ):
+                with self.subTest(overlay_case=label):
+                    overlay_out = tmp_dir / f"out-overlay-{label}.txt"
+                    overlay_out.write_text("", encoding="utf-8")
+                    overlay_args = tmp_dir / f"args-overlay-{label}.json"
+                    overlay_proc = subprocess.run(
+                        ["bash", "-c", script],
+                        env={
+                            **os.environ,
+                            "GITHUB_OUTPUT": str(overlay_out),
+                            "GITHUB_TOKEN": "tok",
+                            "ACTION_PATH": str(stub_dir),
+                            "MAIN_DIR": str(tmp_dir / f"main-overlay-{label}"),
+                            "OUTPUT_DIR": str(tmp_dir / f"site-overlay-{label}"),
+                            "PREVIEW_WORKFLOW": "manual.yml",
+                            "OVERLAY_WORKFLOW": ov_wf,
+                            "OVERLAY_ARTIFACT": ov_art,
+                            "OVERLAY_SUBDIR": ov_sub,
+                            "TARGET_REPO": REPO,
+                            "DEFAULT_BRANCH": "main",
+                            "RELEASE_WORKFLOW": "",
+                            "RELEASE_TAG": "",
+                            "RELEASE_COMMIT": "",
+                            "ALLOW_MISSING_RELEASE_BUNDLE": "false",
+                            "RELEASE_BUNDLE_WAIT_SECONDS": "120",
+                            "STUB_ARGS_FILE": str(overlay_args),
+                        },
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(overlay_proc.returncode, 0, msg=overlay_proc.stderr)
+                    self.assertEqual(overlay_out.read_text(encoding="utf-8"), "published=true\n")
+                    parsed_args = json.loads(overlay_args.read_text(encoding="utf-8"))
+                    if expected_tail is None:
+                        self.assertFalse(any(a.startswith("--overlay-workflow") for a in parsed_args))
+                    else:
+                        self.assertEqual(parsed_args[-3:], expected_tail)
 
             fail_out = tmp_dir / "out-fail.txt"
             fail_out.write_text("", encoding="utf-8")

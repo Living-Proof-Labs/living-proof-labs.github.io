@@ -11,6 +11,21 @@ on:
         required: false
         type: string
         default: manual.yml
+      overlay-workflow:
+        description: Optional workflow filename supplying an overlay artifact for open PR head commits.
+        required: false
+        type: string
+        default: ''
+      overlay-artifact:
+        description: Artifact name to download from overlay-workflow when set.
+        required: false
+        type: string
+        default: pr-preview-reports
+      overlay-subdir:
+        description: Target subdirectory inside each pr/<number>/ preview for the overlay artifact.
+        required: false
+        type: string
+        default: reports
       release-workflow:
         description: Use this release workflow's exact Pages artifact as main instead of rebuilding.
         required: false
@@ -89,6 +104,9 @@ jobs:
         uses: $/.github/actions/publish-pr-previews
         with:
           preview-workflow: ${{ inputs.preview-workflow }}
+          overlay-workflow: ${{ inputs.overlay-workflow }}
+          overlay-artifact: ${{ inputs.overlay-artifact }}
+          overlay-subdir: ${{ inputs.overlay-subdir }}
           release-workflow: ${{ inputs.release-workflow }}
           release-tag: ${{ steps.release.outputs.tag }}
           release-commit: ${{ steps.release.outputs.commit }}
