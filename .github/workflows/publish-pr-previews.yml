@@ -60,7 +60,7 @@ jobs:
   publish:
     # Only the default branch may deploy; a branch or pull-request ref never does.
     if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     # One lock for every deployment of this repository's site, shared with the
     # release deploy job. Each run assembles the whole site inside the lock, so a

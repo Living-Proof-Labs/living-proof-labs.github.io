@@ -37,7 +37,7 @@ jobs:
   # commit runs the same `task verify` with the development label and seals nothing.
   verify:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
     env:
@@ -295,7 +295,7 @@ jobs:
       github.event_name == 'push' && github.ref == 'refs/heads/main' &&
       needs.verify.result == 'success' &&
       (vars.RELEASES_ENABLED == '' || vars.RELEASES_ENABLED == 'true')
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: write
     # The shared writer workflow checks out moving main, then semantic-release
@@ -357,7 +357,7 @@ jobs:
       PUBLISHER_TAG: ${{ needs.release.outputs.git-tag || inputs.release_tag }}
       RELEASE_VERSION: ${{ needs.release.outputs.version }}
       RELEASE_COMMIT: ${{ needs.release.outputs.commit }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
       pages: write
@@ -534,7 +534,7 @@ jobs:
       !cancelled() && github.ref == 'refs/heads/main' &&
       ((github.event_name == 'push' && needs.release.outputs.published == 'true') ||
        (github.event_name == 'workflow_dispatch' && inputs.release_tag != ''))
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: read
