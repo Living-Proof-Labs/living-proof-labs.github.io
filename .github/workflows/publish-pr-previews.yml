@@ -31,6 +31,11 @@ on:
         required: false
         type: string
         default: 'false'
+      overlay-missing-message:
+        description: Optional plain-text message rendered at <overlay-subdir>/index.html when overlay-workflow is set and no matching overlay artifact exists, without overwriting existing manual paths.
+        required: false
+        type: string
+        default: ''
       release-workflow:
         description: Use this release workflow's exact Pages artifact as main instead of rebuilding.
         required: false
@@ -113,6 +118,7 @@ jobs:
           overlay-artifact: ${{ inputs.overlay-artifact }}
           overlay-subdir: ${{ inputs.overlay-subdir }}
           overlay-default-branch: ${{ inputs.overlay-default-branch }}
+          overlay-missing-message: ${{ inputs.overlay-missing-message }}
           release-workflow: ${{ inputs.release-workflow }}
           release-tag: ${{ steps.release.outputs.tag }}
           release-commit: ${{ steps.release.outputs.commit }}

@@ -51,6 +51,14 @@ inputs:
       manual files or pr/.
     required: false
     default: 'false'
+  overlay-missing-message:
+    description: >-
+      Optional plain-text message rendered at <overlay-subdir>/index.html when
+      overlay-workflow is set and no matching overlay artifact exists (for a PR
+      preview or, with overlay-default-branch, on the default branch). Existing
+      manual paths are never overwritten.
+    required: false
+    default: ''
   release-workflow:
     description: When set, restore the exact release Pages artifact instead of using main-dir.
     required: false
@@ -112,6 +120,7 @@ runs:
         OVERLAY_ARTIFACT: ${{ inputs.overlay-artifact }}
         OVERLAY_SUBDIR: ${{ inputs.overlay-subdir }}
         OVERLAY_DEFAULT_BRANCH: ${{ inputs.overlay-default-branch }}
+        OVERLAY_MISSING_MESSAGE: ${{ inputs.overlay-missing-message }}
         TARGET_REPO: ${{ github.repository }}
         DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         RELEASE_WORKFLOW: ${{ inputs.release-workflow }}
@@ -122,6 +131,9 @@ runs:
       run: |
         set -euo pipefail
         overlay_workflow="${OVERLAY_WORKFLOW:-}"
+        overlay_missing_message="${OVERLAY_MISSING_MESSAGE:-}"
+        overlay_missing_message="${overlay_missing_message#"${overlay_missing_message%%[![:space:]]*}"}"
+        overlay_missing_message="${overlay_missing_message%"${overlay_missing_message##*[![:space:]]}"}"
         overlay_default_branch="${OVERLAY_DEFAULT_BRANCH:-}"
         overlay_default_branch="${overlay_default_branch#"${overlay_default_branch%%[![:space:]]*}"}"
         overlay_default_branch="${overlay_default_branch%"${overlay_default_branch##*[![:space:]]}"}"
@@ -146,6 +158,10 @@ runs:
             exit 1
             ;;
         esac
+        if [[ -n "$overlay_missing_message" && -z "${overlay_workflow//[[:space:]]/}" ]]; then
+          echo "overlay-missing-message requires overlay-workflow to be set" >&2
+          exit 1
+        fi
         if [[ -n "$RELEASE_WORKFLOW" ]]; then
           restore_args=(
             --repo "$TARGET_REPO"
@@ -185,6 +201,11 @@ runs:
           assemble_args+=(
             --overlay-default-branch
             --default-branch="${DEFAULT_BRANCH}"
+          )
+        fi
+        if [[ -n "$overlay_missing_message" ]]; then
+          assemble_args+=(
+            "--overlay-missing-message=${overlay_missing_message}"
           )
         fi
         python3 "${ACTION_PATH}/publish_pr_previews.py" assemble "${assemble_args[@]}"

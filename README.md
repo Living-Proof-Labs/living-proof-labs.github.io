@@ -201,7 +201,12 @@ Rules the pieces enforce together:
    files, dotfiles, and any path already present in the released manual
    (case-insensitively) are never overwritten. When no unexpired default-branch
    artifact exists, or downloading, validating, or extracting it fails, the
-   released manual and open PR previews still publish unchanged. Set
+   released manual and open PR previews still publish unchanged. Callers that
+   link directly to `<overlay-subdir>/` can set `overlay-missing-message` to
+   plain text (default `''`, requiring `overlay-workflow`) to render a short
+   unavailable page with a relative link back to the manual whenever no
+   matching overlay exists, without overwriting any existing path in the
+   preview or released manual. Set
    `overlay-default-branch: 'true'` on both the preview workflow and the
    release deploy call to `publish-pr-previews`, or a release deploy will omit
    `<overlay-subdir>/` until the next preview refresh; triggering events must
