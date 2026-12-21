@@ -29,7 +29,7 @@ jobs:
       (github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch')
     permissions:
       contents: read
-    uses: Living-Proof-Labs/release-action/.github/workflows/semantic-release-candidate.yml@9448184587b3e09e08d151315b994b79f2d7e7fc # v1.5.22
+    uses: Living-Proof-Labs/release-action/.github/workflows/semantic-release-candidate.yml@87b56b8005570432c6799842c48a9216651ab8fc # v1.5.24
     with:
       replay-tag: ${{ inputs.release_tag || '' }}
   # Release-first (#135), collaboration-guidelines docs/releases.md L99-103:
@@ -68,7 +68,7 @@ jobs:
             -v "$PWD:/workspace" \
             -v "$RUNNER_TEMP/docs-venv:/tmp/docs-venv" \
             -w /workspace \
-            ghcr.io/living-proof-labs/browser-development:1.0.1@sha256:e46c0db78312c2e71906148907dcbbc94abad9901c804652422eaa40bb060048 \
+            ghcr.io/living-proof-labs/browser-development:1.0.3@sha256:0eac858b6dc0cfeb6217e2337e079aa5dfd0d0e285c55e566a3c46cf87acecbc \
             task setup
       - name: Verify this main commit unversioned, without network access
         run: |
@@ -82,7 +82,7 @@ jobs:
             -v "$PWD:/workspace" \
             -v "$RUNNER_TEMP/docs-venv:/tmp/docs-venv:ro" \
             -w /workspace \
-            ghcr.io/living-proof-labs/browser-development:1.0.1@sha256:e46c0db78312c2e71906148907dcbbc94abad9901c804652422eaa40bb060048 \
+            ghcr.io/living-proof-labs/browser-development:1.0.3@sha256:0eac858b6dc0cfeb6217e2337e079aa5dfd0d0e285c55e566a3c46cf87acecbc \
             task verify
   # Pull requests and the workflow_dispatch retry build from `version`. A main push
   # builds only after `release` published v<version> at github.sha, from its outputs.
@@ -139,7 +139,7 @@ jobs:
             -v "$PWD:/workspace" \
             -v "$RUNNER_TEMP/docs-venv:/tmp/docs-venv" \
             -w /workspace \
-            ghcr.io/living-proof-labs/browser-development:1.0.1@sha256:e46c0db78312c2e71906148907dcbbc94abad9901c804652422eaa40bb060048 \
+            ghcr.io/living-proof-labs/browser-development:1.0.3@sha256:0eac858b6dc0cfeb6217e2337e079aa5dfd0d0e285c55e566a3c46cf87acecbc \
             task setup
       - name: Stage the checkout theme for the example manual
         if: github.event_name == 'pull_request'
@@ -162,7 +162,7 @@ jobs:
             -v "$RUNNER_TEMP/theme-example:/workspace" \
             -v "$RUNNER_TEMP/docs-venv:/tmp/docs-venv:ro" \
             -w /workspace \
-            ghcr.io/living-proof-labs/browser-development:1.0.1@sha256:e46c0db78312c2e71906148907dcbbc94abad9901c804652422eaa40bb060048 \
+            ghcr.io/living-proof-labs/browser-development:1.0.3@sha256:0eac858b6dc0cfeb6217e2337e079aa5dfd0d0e285c55e566a3c46cf87acecbc \
             sh -ec 'zensical build --clean -f mkdocs.yml && python check.py'
       - name: Build and verify candidate without network access
         run: |
@@ -176,7 +176,7 @@ jobs:
             -v "$PWD:/workspace" \
             -v "$RUNNER_TEMP/docs-venv:/tmp/docs-venv:ro" \
             -w /workspace \
-            ghcr.io/living-proof-labs/browser-development:1.0.1@sha256:e46c0db78312c2e71906148907dcbbc94abad9901c804652422eaa40bb060048 \
+            ghcr.io/living-proof-labs/browser-development:1.0.3@sha256:0eac858b6dc0cfeb6217e2337e079aa5dfd0d0e285c55e566a3c46cf87acecbc \
             task verify
       - name: Bind verified site bytes to this publisher revision and run
         id: seal
@@ -332,7 +332,7 @@ jobs:
           cp tools/release_git "$dir/git"
           chmod 0755 "$dir/git"
           echo "$dir" >> "$GITHUB_PATH"
-      - uses: Living-Proof-Labs/release-action/.github/actions/semantic-release@9448184587b3e09e08d151315b994b79f2d7e7fc # v1.5.22
+      - uses: Living-Proof-Labs/release-action/.github/actions/semantic-release@87b56b8005570432c6799842c48a9216651ab8fc # v1.5.24
         id: release
         with:
           token: ${{ github.token }}
@@ -555,7 +555,7 @@ jobs:
             echo "commit=$(jq -er .commit content.lock.json)"
             echo "manifest=$(jq -er .manifest_sha256 content.lock.json)"
           } >> "$GITHUB_OUTPUT"
-      - uses: Living-Proof-Labs/.github/actions/post-release-check@v1.15.6
+      - uses: Living-Proof-Labs/.github/actions/post-release-check@v1.16.2
         with:
           mode: live
           checkout: 'false'
