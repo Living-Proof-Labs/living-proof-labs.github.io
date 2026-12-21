@@ -20,7 +20,7 @@ PUBLISH_PREVIEWS_WORKFLOW = ROOT / ".github" / "workflows" / "publish-pr-preview
 DOCS_WORKFLOW = ROOT / ".github" / "workflows" / "docs.yml"
 
 DEPLOY_PAGES_PIN = "actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346"
-UPLOAD_PAGES_PIN = "actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9"
+UPLOAD_PAGES_PIN = "actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf"
 ATTEMPT_SCOPED_DEFAULT = "github-pages-${{ github.run_attempt }}"
 
 
@@ -197,7 +197,7 @@ class DeployPagesActionTests(unittest.TestCase):
     def test_upload_pages_artifact_action_exports_attempt_scoped_name_and_id(self) -> None:
         self.assertTrue(UPLOAD_PAGES_ACTION.is_file())
         raw_text = UPLOAD_PAGES_ACTION.read_text(encoding="utf-8")
-        self.assertIn(f"{UPLOAD_PAGES_PIN} # v5.0.0", raw_text)
+        self.assertIn(f"{UPLOAD_PAGES_PIN} # v5.0.1", raw_text)
         action = yaml.safe_load(raw_text)
         self.assertEqual(action["runs"]["using"], "composite")
         self.assertEqual(
