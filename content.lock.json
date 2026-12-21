@@ -1,7 +1,7 @@
 {
   "mode": "documentation-v1",
   "repository": "Living-Proof-Labs/.github",
-  "commit": "af19902a1bca73d4cd212286b1d876a0ac1ad816",
-  "manifest_sha256": "2c38513efba57ce8860862baa852e3e5ac4d2ba663ebb3f532373503503124d0",
-  "release_tag": "v1.16.7"
+  "commit": "211be78792c120fe5168d88452f22a720291c10a",
+  "manifest_sha256": "6be01784ea012541332f540a891f9adff5795af630431238e96a824852d0bfe5",
+  "release_tag": "v1.16.8"
 }
