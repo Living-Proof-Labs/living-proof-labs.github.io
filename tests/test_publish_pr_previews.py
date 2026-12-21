@@ -2850,8 +2850,11 @@ class OverlayMissingMessageTests(unittest.TestCase):
             self.assertFalse((out / "pr" / "21" / "scenarios").exists())
             self.assertFalse((out / "scenarios").exists())
 
+        failed_hits: list[str] = []
+
         def fail_overlay_download(url: str) -> bytes:
-            if "/211/" in url or "/artifacts/211/" in url:
+            if url.endswith("/211.zip"):
+                failed_hits.append(url)
                 raise urllib.error.URLError("transient network error")
             return api.get_bytes(url)
 
@@ -2870,6 +2873,7 @@ class OverlayMissingMessageTests(unittest.TestCase):
                 default_branch="main",
                 overlay_missing_message="Should not mask download failure.",
             )
+            self.assertEqual(len(failed_hits), 2)
             self.assertEqual((out_err / "pr" / "21" / "index.html").read_bytes(), b"pr21")
             self.assertFalse((out_err / "pr" / "21" / "scenarios").exists())
             self.assertFalse((out_err / "scenarios").exists())
