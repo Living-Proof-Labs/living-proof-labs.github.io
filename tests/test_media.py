@@ -31,7 +31,8 @@ RECORDING = {
     'g1-comparison.mp4': '918330b81b9e4de5c6a5b9c5b3aa81de21c42e9ddd246c049e8b1acdb07ca0ca',
     'g1-comparison-poster.jpg': 'f4cf729e36fd5a6def52a151346e1aae842023694f74895ab3190452de361455',
     'g1-comparison.en.vtt': 'f98557762b887358a5c5dd41589e0ed96df42fcaf587e43d9b1c9543c5459aec',
-    'NOTICE.txt': '2b35bea898ca20b2fc0f1b09651b45478179ac51924cdc8881ca1af20073e088',
+    'NOTICE.txt': 'ef323074c37f265cd9778e96f389ece1eef71d5d867a1c3ace0907a537943708',
+    'gazebo-g1-corner-left-path-map.png': '0f4057d963ba359d1f8620bc7d2f8183aaa9e2377a9f0cdbe3689c94262f536b',
 }
 CAVEAT = (
     'Historical recording: the Booster T1 pane in the segment from 00:47 to 00:56 '
