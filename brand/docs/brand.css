@@ -80,7 +80,8 @@
     width: 1.5rem;
   }
 
-  .md-header__inner > label.md-header__button[for="__drawer"] {
+  .md-header__inner > label.md-header__button[for="__drawer"],
+  .md-header__inner > button.md-header__button[data-md-component="drawer"] {
     order: -1;
   }
 
