@@ -25,6 +25,19 @@
       ],
       "automerge": false,
       "platformAutomerge": false
+    },
+    {
+      "description": "Ignore major updates to ubuntu runner images until officially supported on GitHub Actions.",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchPackageNames": [
+        "actions/runner-images"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "enabled": false
     }
   ],
   "customManagers": [
