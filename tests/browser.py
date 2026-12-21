@@ -268,7 +268,12 @@ class BrowserTests(unittest.TestCase):
                 # A fresh load keeps its pending hashchange from closing the drawer.
                 self.page.goto(self.base + '/')
                 self.page.reload()
-                self.page.locator('label.md-header__button[for="__drawer"]').first.click()
+                # Zensical UI upgrades the drawer label to a native button.
+                drawer = self.page.locator('button[data-md-component="drawer"]')
+                expect(drawer).to_have_css('order', '-1')
+                expect(drawer).to_have_attribute('aria-expanded', 'false')
+                drawer.click()
+                expect(drawer).to_have_attribute('aria-expanded', 'true')
                 expect(self.page.locator('#__drawer')).to_be_checked()
                 link = self.page.locator('.md-nav--primary').get_by_role('link', name='Vision and terminology', exact=True)
                 expect(link).to_be_in_viewport()
