@@ -53,10 +53,12 @@ inputs:
     default: 'false'
   overlay-missing-message:
     description: >-
-      Optional plain-text message rendered at <overlay-subdir>/index.html when
-      overlay-workflow is set and no matching overlay artifact exists (for a PR
-      preview or, with overlay-default-branch, on the default branch). Existing
-      manual paths are never overwritten.
+      Optional plain-text message (<= 500 chars, no internal control characters
+      or newlines; whitespace-only disables) rendered at
+      <overlay-subdir>/index.html when overlay-workflow is set and no matching
+      overlay artifact exists (for a PR preview or, with overlay-default-branch,
+      on the default branch). Requires overlay-workflow; existing manual paths
+      are never overwritten.
     required: false
     default: ''
   release-workflow:

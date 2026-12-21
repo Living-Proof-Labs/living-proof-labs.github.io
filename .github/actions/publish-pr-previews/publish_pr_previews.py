@@ -76,6 +76,7 @@ RESERVED_DEFAULT_BRANCH_TOP_LEVEL = frozenset(
 )
 PAGE_SIZE = 100
 MAX_PAGES = 30
+MAX_OVERLAY_MISSING_MESSAGE_LENGTH = 500
 RELEASE_TAG = re.compile(r"^v(\d+\.\d+\.\d+)$")
 SHA = re.compile(r"^[0-9a-f]{40}$")
 
@@ -283,7 +284,14 @@ def validate_default_branch(default_branch: str) -> str:
     return default_branch
 
 
-MAX_OVERLAY_MISSING_MESSAGE_LENGTH = 500
+def _has_unsafe_display_control_chars(value: str) -> bool:
+    return _has_control_chars(value) or any(
+        0x80 <= ord(ch) <= 0x9F
+        or ord(ch) in (0x2028, 0x2029)
+        or 0x202A <= ord(ch) <= 0x202E
+        or 0x2066 <= ord(ch) <= 0x2069
+        for ch in value
+    )
 
 
 def validate_overlay_missing_message(message: str) -> str:
@@ -291,7 +299,7 @@ def validate_overlay_missing_message(message: str) -> str:
     cleaned = message.strip()
     if not cleaned:
         return ""
-    if _has_control_chars(cleaned):
+    if _has_unsafe_display_control_chars(cleaned):
         raise ValueError("Invalid overlay missing message: control characters are not allowed")
     if len(cleaned) > MAX_OVERLAY_MISSING_MESSAGE_LENGTH:
         raise ValueError(
@@ -680,8 +688,13 @@ def write_missing_overlay_page(
     repo: str,
     message: str,
     context_label: str,
+    stage_parent: Path | None = None,
 ) -> bool:
-    """Write a placeholder index.html at target_root/subdir_rel without overwriting existing paths."""
+    """Atomically install a placeholder index.html at target_root/subdir_rel without overwriting."""
+    validated_message = validate_overlay_missing_message(message)
+    if not validated_message:
+        raise ValueError("Invalid overlay missing message: must be non-empty")
+
     root_resolved, overlay_dir = _check_overlay_target(target_root, subdir_rel)
     collision = _find_existing_case_insensitive_collision(root_resolved, subdir_rel)
     if collision is not None:
@@ -692,27 +705,52 @@ def write_missing_overlay_page(
         )
         return False
 
-    created_dirs: list[Path] = []
-    current = root_resolved
-    try:
-        for part in subdir_rel.parts:
-            current = current / part
-            if not current.exists():
-                current.mkdir()
-                created_dirs.append(current)
-        _check_overlay_target(target_root, subdir_rel)
-        back_href = "../" * len(subdir_rel.parts)
-        page_html = render_missing_overlay_html(
-            repo,
-            subdir_rel,
-            message,
-            back_href=back_href,
-            context_label=context_label,
-        )
-        (overlay_dir / "index.html").write_text(page_html, encoding="utf-8")
-    except Exception:
-        _cleanup_created_parents(created_dirs)
-        raise
+    back_href = "../" * len(subdir_rel.parts)
+    page_html = render_missing_overlay_html(
+        repo,
+        subdir_rel,
+        validated_message,
+        back_href=back_href,
+        context_label=context_label,
+    )
+    staging_parent = stage_parent if stage_parent is not None else root_resolved.parent
+
+    with tempfile.TemporaryDirectory(
+        prefix="living-proof-labs-overlay-", dir=staging_parent
+    ) as stage_root:
+        stage_dir = Path(stage_root) / "overlay"
+        stage_dir.mkdir()
+        (stage_dir / "index.html").write_text(page_html, encoding="utf-8")
+
+        created_parents: list[Path] = []
+        current = root_resolved
+        try:
+            for part in subdir_rel.parts[:-1]:
+                current = current / part
+                if not current.exists():
+                    current.mkdir()
+                    created_parents.append(current)
+
+            _, overlay_dir = _check_overlay_target(target_root, subdir_rel)
+            collision = _find_existing_case_insensitive_collision(root_resolved, subdir_rel)
+            if collision is not None or overlay_dir.exists():
+                target_label = (
+                    collision.relative_to(root_resolved)
+                    if collision is not None
+                    else overlay_dir.relative_to(root_resolved)
+                )
+                print(
+                    f"Warning: skipping missing-overlay placeholder: existing path collides at "
+                    f"{target_label}",
+                    file=sys.stderr,
+                )
+                _cleanup_created_parents(created_parents)
+                return False
+
+            os.rename(stage_dir, overlay_dir)
+        except Exception:
+            _cleanup_created_parents(created_parents)
+            raise
     return True
 
 
@@ -818,6 +856,7 @@ def assemble_site(
                             repo=repo,
                             message=validated_missing_message,
                             context_label=f"PR #{number} ({head_sha[:7]})",
+                            stage_parent=overlay_stage_parent,
                         )
                         if wrote:
                             print(
@@ -888,6 +927,7 @@ def assemble_site(
                             repo=repo,
                             message=validated_missing_message,
                             context_label=validated_default_branch,
+                            stage_parent=overlay_stage_parent,
                         )
                         if wrote:
                             print(
@@ -1133,7 +1173,11 @@ def main(argv: list[str] | None = None) -> int:
     assemble.add_argument(
         "--overlay-missing-message",
         default="",
-        help="Optional plain-text message rendered at <overlay-subdir>/index.html when no matching overlay exists",
+        help=(
+            "Optional plain-text message (<= 500 chars, no internal control chars or newlines; "
+            "whitespace-only disables; requires --overlay-workflow; use --overlay-missing-message=... "
+            "for leading dashes) rendered at <overlay-subdir>/index.html when no matching overlay exists"
+        ),
     )
 
     release = sub.add_parser("resolve-release", help="Resolve the latest published release")

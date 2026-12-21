@@ -32,7 +32,7 @@ on:
         type: string
         default: 'false'
       overlay-missing-message:
-        description: Optional plain-text message rendered at <overlay-subdir>/index.html when overlay-workflow is set and no matching overlay artifact exists, without overwriting existing manual paths.
+        description: Optional plain-text message (<= 500 chars, no internal control characters or newlines; whitespace-only disables) rendered at <overlay-subdir>/index.html when overlay-workflow is set and no matching overlay artifact exists, without overwriting existing manual paths.
         required: false
         type: string
         default: ''
