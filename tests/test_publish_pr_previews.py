@@ -2215,6 +2215,7 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
             "overlay-artifact",
             "overlay-subdir",
             "overlay-default-branch",
+            "overlay-missing-message",
             "allow-missing-release-bundle",
             "release-bundle-wait-seconds",
             "artifact-name",
@@ -2225,6 +2226,7 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
         self.assertEqual(action["inputs"]["overlay-artifact"]["default"], "pr-preview-reports")
         self.assertEqual(action["inputs"]["overlay-subdir"]["default"], "reports")
         self.assertEqual(action["inputs"]["overlay-default-branch"]["default"], "false")
+        self.assertEqual(action["inputs"]["overlay-missing-message"]["default"], "")
         self.assertEqual(action["inputs"]["allow-missing-release-bundle"]["default"], "false")
         self.assertEqual(
             action["inputs"]["artifact-name"]["default"],
@@ -2238,6 +2240,7 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
         self.assertEqual(wf_inputs["overlay-artifact"]["default"], "pr-preview-reports")
         self.assertEqual(wf_inputs["overlay-subdir"]["default"], "reports")
         self.assertEqual(wf_inputs["overlay-default-branch"]["default"], "false")
+        self.assertEqual(wf_inputs["overlay-missing-message"]["default"], "")
 
         steps = action["runs"]["steps"]
         upload_idx = next(i for i, s in enumerate(steps) if s.get("id") == "upload")
@@ -2263,6 +2266,10 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
         self.assertEqual(
             assemble_step["with"]["overlay-default-branch"],
             "${{ inputs.overlay-default-branch }}",
+        )
+        self.assertEqual(
+            assemble_step["with"]["overlay-missing-message"],
+            "${{ inputs.overlay-missing-message }}",
         )
         deploy_step = next(s for s in publish_steps if s.get("id") == "deployment")
         self.assertIn("steps.assemble.outputs.published == 'true'", deploy_step["if"])
@@ -2515,6 +2522,516 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
             fail_proc = subprocess.run(["bash", "-c", script], env=fail_env, capture_output=True, text=True, check=False)
             self.assertNotEqual(fail_proc.returncode, 0)
             self.assertEqual(fail_out.read_text(encoding="utf-8"), "")
+
+
+class OverlayMissingMessageTests(unittest.TestCase):
+    def test_pr_missing_overlay_writes_escaped_placeholder_and_preserves_present_and_colliding(self) -> None:
+        api = FakeGitHub()
+        api.add_pr(10, SHA_A)
+        api.add_preview(100, SHA_A, {"index.html": b"pr10"})
+        api.add_pr(11, SHA_B)
+        api.add_preview(110, SHA_B, {"index.html": b"pr11"})
+        api.add_preview(
+            111,
+            SHA_B,
+            {"index.html": b"real overlay"},
+            event="workflow_dispatch",
+            workflow="scenarios.yml",
+            artifact_name="pr-preview-reports",
+            raw_zip=True,
+        )
+        api.add_pr(12, "c" * 40)
+        api.add_preview(120, "c" * 40, {"index.html": b"pr12", "Scenarios/existing.html": b"keep"})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "site"
+            publish_pr_previews.assemble_site(
+                REPO,
+                "manual.yml",
+                _main_dir(tmp),
+                out,
+                api.get_json,
+                api.get_bytes,
+                overlay_workflow="scenarios.yml",
+                overlay_subdir="nested/scenarios",
+                overlay_missing_message='Reports <script>"x"</script> & not ready yet.',
+            )
+            placeholder = (out / "pr" / "10" / "nested" / "scenarios" / "index.html").read_text(encoding="utf-8")
+            self.assertIn("nested/scenarios/ unavailable", placeholder)
+            self.assertIn("Reports &lt;script&gt;&quot;x&quot;&lt;/script&gt; &amp; not ready yet.", placeholder)
+            self.assertNotIn("<script>", placeholder)
+            self.assertIn(f"PR #10 ({SHA_A[:7]})", placeholder)
+            self.assertIn('href="../../"', placeholder)
+
+            self.assertEqual(
+                (out / "pr" / "11" / "nested" / "scenarios" / "index.html").read_bytes(),
+                b"real overlay",
+            )
+            self.assertEqual((out / "pr" / "12" / "index.html").read_bytes(), b"pr12")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "site-collide"
+            publish_pr_previews.assemble_site(
+                REPO,
+                "manual.yml",
+                _main_dir(tmp),
+                out,
+                api.get_json,
+                api.get_bytes,
+                overlay_workflow="scenarios.yml",
+                overlay_subdir="scenarios",
+                overlay_missing_message="Unavailable here.",
+            )
+            self.assertEqual((out / "pr" / "12" / "Scenarios" / "existing.html").read_bytes(), b"keep")
+            self.assertFalse((out / "pr" / "12" / "scenarios").exists())
+            single_placeholder = (out / "pr" / "10" / "scenarios" / "index.html").read_text(encoding="utf-8")
+            self.assertIn('href="../"', single_placeholder)
+
+    def test_default_branch_missing_overlay_writes_placeholder_unless_present_or_colliding(self) -> None:
+        api = FakeGitHub()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "site"
+            publish_pr_previews.assemble_site(
+                REPO,
+                "manual.yml",
+                _main_dir(tmp),
+                out,
+                api.get_json,
+                api.get_bytes,
+                overlay_workflow="scenarios.yml",
+                overlay_subdir="scenarios",
+                overlay_default_branch=True,
+                default_branch="main",
+                overlay_missing_message="No default-branch run yet.",
+            )
+            placeholder = (out / "scenarios" / "index.html").read_text(encoding="utf-8")
+            self.assertIn("No default-branch run yet.", placeholder)
+            self.assertIn("main", placeholder)
+            self.assertIn('href="../"', placeholder)
+
+        api_with_overlay = FakeGitHub()
+        api_with_overlay.add_preview(
+            200,
+            SHA_A,
+            {"index.html": b"main overlay"},
+            event="workflow_dispatch",
+            workflow="scenarios.yml",
+            artifact_name="pr-preview-reports",
+            head_branch="main",
+            raw_zip=True,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "site-present"
+            publish_pr_previews.assemble_site(
+                REPO,
+                "manual.yml",
+                _main_dir(tmp),
+                out,
+                api_with_overlay.get_json,
+                api_with_overlay.get_bytes,
+                overlay_workflow="scenarios.yml",
+                overlay_subdir="scenarios",
+                overlay_default_branch=True,
+                default_branch="main",
+                overlay_missing_message="No default-branch run yet.",
+            )
+            self.assertEqual((out / "scenarios" / "index.html").read_bytes(), b"main overlay")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            main_dir = _main_dir(tmp)
+            (main_dir / "Scenarios").mkdir()
+            (main_dir / "Scenarios" / "index.html").write_bytes(b"released")
+            out = Path(tmp) / "site-collision"
+            publish_pr_previews.assemble_site(
+                REPO,
+                "manual.yml",
+                main_dir,
+                out,
+                api.get_json,
+                api.get_bytes,
+                overlay_workflow="scenarios.yml",
+                overlay_subdir="scenarios",
+                overlay_default_branch=True,
+                default_branch="main",
+                overlay_missing_message="Should not overwrite.",
+            )
+            self.assertEqual((out / "Scenarios" / "index.html").read_bytes(), b"released")
+
+    def test_validation_and_symlink_safety(self) -> None:
+        self.assertEqual(publish_pr_previews.validate_overlay_missing_message("   "), "")
+        self.assertEqual(publish_pr_previews.validate_overlay_missing_message(" ok "), "ok")
+        with self.assertRaises(ValueError):
+            publish_pr_previews.validate_overlay_missing_message("bad\nline")
+        with self.assertRaises(ValueError):
+            publish_pr_previews.validate_overlay_missing_message("x" * 501)
+
+        api = FakeGitHub()
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):
+                publish_pr_previews.assemble_site(
+                    REPO,
+                    "manual.yml",
+                    _main_dir(tmp),
+                    Path(tmp) / "out",
+                    api.get_json,
+                    api.get_bytes,
+                    overlay_missing_message="Needs overlay workflow",
+                )
+
+            outside = Path(tmp) / "outside"
+            outside.mkdir()
+            target_root = Path(tmp) / "target"
+            target_root.mkdir()
+            (target_root / "scenarios").symlink_to(outside)
+            with self.assertRaises(ValueError):
+                publish_pr_previews.write_missing_overlay_page(
+                    target_root,
+                    publish_pr_previews.validate_overlay_subdir("scenarios"),
+                    repo=REPO,
+                    message="Unavailable",
+                    context_label="main",
+                )
+            self.assertFalse((outside / "index.html").exists())
+
+    def test_cli_and_action_forward_overlay_missing_message(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        action = yaml.safe_load((root / ".github/actions/publish-pr-previews/action.yml").read_text())
+        script = next(s["run"] for s in action["runs"]["steps"] if s.get("id") == "assemble")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            stub_dir = tmp_dir / "action"
+            stub_dir.mkdir()
+            (stub_dir / "publish_pr_previews.py").write_text(
+                "import json, os, sys\n"
+                "from pathlib import Path\n"
+                "Path(os.environ['STUB_ARGS_FILE']).write_text(json.dumps(sys.argv[1:]))\n"
+                "out = next(a.split('=', 1)[1] for a in sys.argv if a.startswith('--output-dir='))\n"
+                "Path(out).mkdir(parents=True, exist_ok=True)\n",
+                encoding="utf-8",
+            )
+            args_file = tmp_dir / "args.json"
+            out_file = tmp_dir / "out.txt"
+            out_file.write_text("", encoding="utf-8")
+            proc = subprocess.run(
+                ["bash", "-c", script],
+                env={
+                    **os.environ,
+                    "GITHUB_OUTPUT": str(out_file),
+                    "GITHUB_TOKEN": "tok",
+                    "ACTION_PATH": str(stub_dir),
+                    "MAIN_DIR": str(tmp_dir / "main"),
+                    "OUTPUT_DIR": str(tmp_dir / "site"),
+                    "PREVIEW_WORKFLOW": "verify.yml",
+                    "OVERLAY_WORKFLOW": "scenarios.yml",
+                    "OVERLAY_ARTIFACT": "pr-preview-reports",
+                    "OVERLAY_SUBDIR": "scenarios",
+                    "OVERLAY_DEFAULT_BRANCH": "true",
+                    "OVERLAY_MISSING_MESSAGE": "  --leading-dash message  ",
+                    "TARGET_REPO": REPO,
+                    "DEFAULT_BRANCH": "main",
+                    "RELEASE_WORKFLOW": "",
+                    "RELEASE_TAG": "",
+                    "RELEASE_COMMIT": "",
+                    "ALLOW_MISSING_RELEASE_BUNDLE": "false",
+                    "RELEASE_BUNDLE_WAIT_SECONDS": "120",
+                    "STUB_ARGS_FILE": str(args_file),
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            parsed = json.loads(args_file.read_text(encoding="utf-8"))
+            self.assertIn("--overlay-missing-message=--leading-dash message", parsed)
+
+            bad_out = tmp_dir / "bad.txt"
+            bad_out.write_text("", encoding="utf-8")
+            bad_proc = subprocess.run(
+                ["bash", "-c", script],
+                env={
+                    **os.environ,
+                    "GITHUB_OUTPUT": str(bad_out),
+                    "GITHUB_TOKEN": "tok",
+                    "ACTION_PATH": str(stub_dir),
+                    "MAIN_DIR": str(tmp_dir / "main2"),
+                    "OUTPUT_DIR": str(tmp_dir / "site2"),
+                    "PREVIEW_WORKFLOW": "verify.yml",
+                    "OVERLAY_WORKFLOW": "",
+                    "OVERLAY_MISSING_MESSAGE": "Unavailable",
+                    "TARGET_REPO": REPO,
+                    "DEFAULT_BRANCH": "main",
+                    "RELEASE_WORKFLOW": "",
+                    "RELEASE_TAG": "",
+                    "RELEASE_COMMIT": "",
+                    "ALLOW_MISSING_RELEASE_BUNDLE": "false",
+                    "RELEASE_BUNDLE_WAIT_SECONDS": "120",
+                    "STUB_ARGS_FILE": str(args_file),
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(bad_proc.returncode, 0)
+            self.assertIn("overlay-missing-message requires overlay-workflow", bad_proc.stderr)
+
+            api = FakeGitHub()
+            api.add_pr(42, SHA_A)
+            api.add_preview(420, SHA_A, {"index.html": b"manual"})
+            main_dir = _main_dir(tmp)
+            cli_out = tmp_dir / "cli-site"
+            with unittest.mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok"}), unittest.mock.patch.object(
+                publish_pr_previews, "make_client", return_value=(api.get_json, api.get_bytes)
+            ):
+                rc = publish_pr_previews.main([
+                    "assemble",
+                    "--repo", REPO,
+                    "--workflow", "manual.yml",
+                    "--main-dir", str(main_dir),
+                    "--output-dir", str(cli_out),
+                    "--overlay-workflow", "scenarios.yml",
+                    "--overlay-subdir", "scenarios",
+                    "--overlay-missing-message", "CLI unavailable message",
+                ])
+            self.assertEqual(rc, 0)
+            self.assertIn(
+                "CLI unavailable message",
+                (cli_out / "pr" / "42" / "scenarios" / "index.html").read_text(encoding="utf-8"),
+            )
+
+    def test_write_failure_cleans_up_created_parents_without_partial_index(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target_root = Path(tmp) / "target"
+            target_root.mkdir()
+            with unittest.mock.patch.object(
+                publish_pr_previews.os, "rename", side_effect=OSError("disk full")
+            ):
+                with self.assertRaises(OSError):
+                    publish_pr_previews.write_missing_overlay_page(
+                        target_root,
+                        publish_pr_previews.validate_overlay_subdir("nested/scenarios"),
+                        repo=REPO,
+                        message="Unavailable",
+                        context_label="main",
+                    )
+            self.assertFalse((target_root / "nested").exists())
+
+    def test_corrupt_overlay_and_download_error_do_not_write_placeholder(self) -> None:
+        api = FakeGitHub()
+        api.add_pr(21, SHA_A)
+        api.add_preview(210, SHA_A, {"index.html": b"pr21"})
+        api.add_preview(
+            211,
+            SHA_A,
+            {},
+            event="workflow_dispatch",
+            workflow="scenarios.yml",
+            artifact_name="pr-preview-reports",
+            head_branch="main",
+            zip_bytes=b"not a valid zip",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "site"
+            publish_pr_previews.assemble_site(
+                REPO,
+                "manual.yml",
+                _main_dir(tmp),
+                out,
+                api.get_json,
+                api.get_bytes,
+                overlay_workflow="scenarios.yml",
+                overlay_subdir="scenarios",
+                overlay_default_branch=True,
+                default_branch="main",
+                overlay_missing_message="Should not mask corrupt overlay.",
+            )
+            self.assertEqual((out / "pr" / "21" / "index.html").read_bytes(), b"pr21")
+            self.assertFalse((out / "pr" / "21" / "scenarios").exists())
+            self.assertFalse((out / "scenarios").exists())
+
+        failed_hits: list[str] = []
+
+        def fail_overlay_download(url: str) -> bytes:
+            if url.endswith("/211.zip"):
+                failed_hits.append(url)
+                raise urllib.error.URLError("transient network error")
+            return api.get_bytes(url)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_err = Path(tmp) / "site-err"
+            publish_pr_previews.assemble_site(
+                REPO,
+                "manual.yml",
+                _main_dir(tmp),
+                out_err,
+                api.get_json,
+                fail_overlay_download,
+                overlay_workflow="scenarios.yml",
+                overlay_subdir="scenarios",
+                overlay_default_branch=True,
+                default_branch="main",
+                overlay_missing_message="Should not mask download failure.",
+            )
+            self.assertEqual(len(failed_hits), 2)
+            self.assertEqual((out_err / "pr" / "21" / "index.html").read_bytes(), b"pr21")
+            self.assertFalse((out_err / "pr" / "21" / "scenarios").exists())
+            self.assertFalse((out_err / "scenarios").exists())
+
+    def test_boundary_validation_whitespace_and_nested_default_branch(self) -> None:
+        self.assertEqual(len(publish_pr_previews.validate_overlay_missing_message("x" * 500)), 500)
+        for bad in ("bad\u0085ctrl", "bad\u2028sep", "bad\u202ebidi", "bad\u2066iso"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                publish_pr_previews.validate_overlay_missing_message(bad)
+
+        api = FakeGitHub()
+        api.add_pr(30, SHA_A)  # No preview artifact
+        with tempfile.TemporaryDirectory() as tmp:
+            main_dir = _main_dir(tmp)
+            (main_dir / "docs").mkdir()
+            (main_dir / "docs" / "guide.html").write_bytes(b"guide")
+            out = Path(tmp) / "site"
+            publish_pr_previews.assemble_site(
+                REPO,
+                "manual.yml",
+                main_dir,
+                out,
+                api.get_json,
+                api.get_bytes,
+                overlay_workflow="scenarios.yml",
+                overlay_subdir="docs/scenarios",
+                overlay_default_branch=True,
+                default_branch="main",
+                overlay_missing_message="No docs/scenarios run yet.",
+            )
+            self.assertFalse((out / "pr" / "30").exists())
+            self.assertEqual((out / "docs" / "guide.html").read_bytes(), b"guide")
+            nested = (out / "docs" / "scenarios" / "index.html").read_text(encoding="utf-8")
+            self.assertIn('href="../../"', nested)
+            self.assertIn("No docs/scenarios run yet.", nested)
+
+            out_ws = Path(tmp) / "site-ws"
+            publish_pr_previews.assemble_site(
+                REPO,
+                "manual.yml",
+                main_dir,
+                out_ws,
+                api.get_json,
+                api.get_bytes,
+                overlay_workflow="scenarios.yml",
+                overlay_subdir="docs/scenarios",
+                overlay_default_branch=True,
+                default_branch="main",
+                overlay_missing_message="   ",
+            )
+            self.assertFalse((out_ws / "docs" / "scenarios").exists())
+
+            with self.assertRaises(ValueError):
+                publish_pr_previews.assemble_site(
+                    REPO,
+                    "manual.yml",
+                    main_dir,
+                    Path(tmp) / "site-reserved",
+                    api.get_json,
+                    api.get_bytes,
+                    overlay_workflow="scenarios.yml",
+                    overlay_subdir="pr",
+                    overlay_default_branch=True,
+                    default_branch="main",
+                    overlay_missing_message="Reserved path.",
+                )
+
+            with self.assertRaises(ValueError):
+                publish_pr_previews.write_missing_overlay_page(
+                    Path(tmp),
+                    publish_pr_previews.validate_overlay_subdir("scenarios"),
+                    repo=REPO,
+                    message="   ",
+                    context_label="main",
+                )
+
+    def test_action_whitespace_and_special_chars_in_overlay_missing_message(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        action = yaml.safe_load((root / ".github/actions/publish-pr-previews/action.yml").read_text())
+        script = next(s["run"] for s in action["runs"]["steps"] if s.get("id") == "assemble")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            stub_dir = tmp_dir / "action"
+            stub_dir.mkdir()
+            (stub_dir / "publish_pr_previews.py").write_text(
+                "import json, os, sys\n"
+                "from pathlib import Path\n"
+                "Path(os.environ['STUB_ARGS_FILE']).write_text(json.dumps(sys.argv[1:]))\n"
+                "out = next(a.split('=', 1)[1] for a in sys.argv if a.startswith('--output-dir='))\n"
+                "Path(out).mkdir(parents=True, exist_ok=True)\n",
+                encoding="utf-8",
+            )
+            args_file = tmp_dir / "args.json"
+            out_file = tmp_dir / "out.txt"
+            out_file.write_text("", encoding="utf-8")
+            # Whitespace-only message with empty overlay-workflow is accepted and omitted.
+            proc_ws = subprocess.run(
+                ["bash", "-c", script],
+                env={
+                    **os.environ,
+                    "GITHUB_OUTPUT": str(out_file),
+                    "GITHUB_TOKEN": "tok",
+                    "ACTION_PATH": str(stub_dir),
+                    "MAIN_DIR": str(tmp_dir / "main-ws"),
+                    "OUTPUT_DIR": str(tmp_dir / "site-ws"),
+                    "PREVIEW_WORKFLOW": "verify.yml",
+                    "OVERLAY_WORKFLOW": "",
+                    "OVERLAY_MISSING_MESSAGE": "   \t  ",
+                    "TARGET_REPO": REPO,
+                    "DEFAULT_BRANCH": "main",
+                    "RELEASE_WORKFLOW": "",
+                    "RELEASE_TAG": "",
+                    "RELEASE_COMMIT": "",
+                    "ALLOW_MISSING_RELEASE_BUNDLE": "false",
+                    "RELEASE_BUNDLE_WAIT_SECONDS": "120",
+                    "STUB_ARGS_FILE": str(args_file),
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_ws.returncode, 0, msg=proc_ws.stderr)
+            parsed_ws = json.loads(args_file.read_text(encoding="utf-8"))
+            self.assertFalse(any(a.startswith("--overlay-missing-message") for a in parsed_ws))
+
+            special = "No reports for 'PR' \"yet\" $(id) `uname` * — café"
+            out_file.write_text("", encoding="utf-8")
+            proc_sp = subprocess.run(
+                ["bash", "-c", script],
+                env={
+                    **os.environ,
+                    "GITHUB_OUTPUT": str(out_file),
+                    "GITHUB_TOKEN": "tok",
+                    "ACTION_PATH": str(stub_dir),
+                    "MAIN_DIR": str(tmp_dir / "main-sp"),
+                    "OUTPUT_DIR": str(tmp_dir / "site-sp"),
+                    "PREVIEW_WORKFLOW": "verify.yml",
+                    "OVERLAY_WORKFLOW": "scenarios.yml",
+                    "OVERLAY_ARTIFACT": "pr-preview-reports",
+                    "OVERLAY_SUBDIR": "scenarios",
+                    "OVERLAY_DEFAULT_BRANCH": "true",
+                    "OVERLAY_MISSING_MESSAGE": special,
+                    "TARGET_REPO": REPO,
+                    "DEFAULT_BRANCH": "main",
+                    "RELEASE_WORKFLOW": "",
+                    "RELEASE_TAG": "",
+                    "RELEASE_COMMIT": "",
+                    "ALLOW_MISSING_RELEASE_BUNDLE": "false",
+                    "RELEASE_BUNDLE_WAIT_SECONDS": "120",
+                    "STUB_ARGS_FILE": str(args_file),
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_sp.returncode, 0, msg=proc_sp.stderr)
+            parsed_sp = json.loads(args_file.read_text(encoding="utf-8"))
+            self.assertIn(f"--overlay-missing-message={special}", parsed_sp)
 
 
 if __name__ == "__main__":

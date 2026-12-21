@@ -201,10 +201,17 @@ Rules the pieces enforce together:
    files, dotfiles, and any path already present in the released manual
    (case-insensitively) are never overwritten. When no unexpired default-branch
    artifact exists, or downloading, validating, or extracting it fails, the
-   released manual and open PR previews still publish unchanged. Set
-   `overlay-default-branch: 'true'` on both the preview workflow and the
-   release deploy call to `publish-pr-previews`, or a release deploy will omit
-   `<overlay-subdir>/` until the next preview refresh; triggering events must
+   released manual and open PR previews still publish unchanged. Callers that
+   link directly to `<overlay-subdir>/` can set `overlay-missing-message` to
+   plain text (default `''`, up to 500 characters with no internal control
+   characters or newlines; whitespace-only disables it; requires
+   `overlay-workflow`) to render a short unavailable page with a relative link
+   back to the manual whenever no matching overlay exists, without overwriting
+   any existing path in the preview or released manual. Set
+   `overlay-default-branch: 'true'` (and `overlay-missing-message`, when used)
+   on both the preview workflow and the release deploy call to
+   `publish-pr-previews`, or a release deploy will omit `<overlay-subdir>/`
+   until the next preview refresh; triggering events must
    include `github.event.repository.default_branch` (for example, `schedule`
    events omit it).
 3. **One deployer lock.** Every deployment of a repository's site runs inside the

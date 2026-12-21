@@ -76,6 +76,7 @@ RESERVED_DEFAULT_BRANCH_TOP_LEVEL = frozenset(
 )
 PAGE_SIZE = 100
 MAX_PAGES = 30
+MAX_OVERLAY_MISSING_MESSAGE_LENGTH = 500
 RELEASE_TAG = re.compile(r"^v(\d+\.\d+\.\d+)$")
 SHA = re.compile(r"^[0-9a-f]{40}$")
 
@@ -281,6 +282,30 @@ def validate_default_branch(default_branch: str) -> str:
     if not default_branch or default_branch != default_branch.strip() or _has_control_chars(default_branch):
         raise ValueError(f"Invalid default branch name: {default_branch!r}")
     return default_branch
+
+
+def _has_unsafe_display_control_chars(value: str) -> bool:
+    return _has_control_chars(value) or any(
+        0x80 <= ord(ch) <= 0x9F
+        or ord(ch) in (0x2028, 0x2029)
+        or 0x202A <= ord(ch) <= 0x202E
+        or 0x2066 <= ord(ch) <= 0x2069
+        for ch in value
+    )
+
+
+def validate_overlay_missing_message(message: str) -> str:
+    """Validate optional plain-text message shown when no matching overlay exists."""
+    cleaned = message.strip()
+    if not cleaned:
+        return ""
+    if _has_unsafe_display_control_chars(cleaned):
+        raise ValueError("Invalid overlay missing message: control characters are not allowed")
+    if len(cleaned) > MAX_OVERLAY_MISSING_MESSAGE_LENGTH:
+        raise ValueError(
+            f"Invalid overlay missing message: must be at most {MAX_OVERLAY_MISSING_MESSAGE_LENGTH} characters"
+        )
+    return cleaned
 
 
 def validate_default_branch_overlay_subdir(subdir_rel: PurePosixPath) -> PurePosixPath:
@@ -617,6 +642,118 @@ def render_pr_index_html(repo: str, previews: list[dict[str, Any]]) -> str:
 """
 
 
+def render_missing_overlay_html(
+    repo: str,
+    subdir_rel: PurePosixPath,
+    message: str,
+    *,
+    back_href: str,
+    context_label: str,
+) -> str:
+    """Render a minimal placeholder page when no matching overlay artifact exists."""
+    escaped_repo = html.escape(repo, quote=True)
+    escaped_subdir = html.escape(subdir_rel.as_posix(), quote=True)
+    escaped_message = html.escape(message, quote=True)
+    escaped_back = html.escape(back_href, quote=True)
+    escaped_context = html.escape(context_label, quote=True)
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{escaped_subdir}/ unavailable — {escaped_repo}</title>
+  <style>
+    body {{ font-family: system-ui, -apple-system, sans-serif; max-width: 48rem; margin: 3rem auto; padding: 0 1.25rem; line-height: 1.6; color: #1f2328; }}
+    h1 {{ font-size: 1.5rem; margin-bottom: 0.5rem; }}
+    p.meta {{ color: #656d76; font-size: 0.95rem; }}
+    p.back {{ margin-top: 1.5rem; }}
+    a {{ color: #0969da; text-decoration: none; }}
+    a:hover {{ text-decoration: underline; }}
+  </style>
+</head>
+<body>
+  <h1>{escaped_subdir}/ unavailable</h1>
+  <p>{escaped_message}</p>
+  <p class="meta">No matching published overlay was found for {escaped_context}.</p>
+  <p class="back"><a href="{escaped_back}">&larr; Back to manual</a></p>
+</body>
+</html>
+"""
+
+
+def write_missing_overlay_page(
+    target_root: Path,
+    subdir_rel: PurePosixPath,
+    *,
+    repo: str,
+    message: str,
+    context_label: str,
+    stage_parent: Path | None = None,
+) -> bool:
+    """Atomically install a placeholder index.html at target_root/subdir_rel without overwriting."""
+    validated_message = validate_overlay_missing_message(message)
+    if not validated_message:
+        raise ValueError("Invalid overlay missing message: must be non-empty")
+
+    root_resolved, overlay_dir = _check_overlay_target(target_root, subdir_rel)
+    collision = _find_existing_case_insensitive_collision(root_resolved, subdir_rel)
+    if collision is not None:
+        print(
+            f"Warning: skipping missing-overlay placeholder: existing path collides at "
+            f"{collision.relative_to(root_resolved)}",
+            file=sys.stderr,
+        )
+        return False
+
+    back_href = "../" * len(subdir_rel.parts)
+    page_html = render_missing_overlay_html(
+        repo,
+        subdir_rel,
+        validated_message,
+        back_href=back_href,
+        context_label=context_label,
+    )
+    staging_parent = stage_parent if stage_parent is not None else root_resolved.parent
+
+    with tempfile.TemporaryDirectory(
+        prefix="living-proof-labs-overlay-", dir=staging_parent
+    ) as stage_root:
+        stage_dir = Path(stage_root) / "overlay"
+        stage_dir.mkdir()
+        (stage_dir / "index.html").write_text(page_html, encoding="utf-8")
+
+        created_parents: list[Path] = []
+        current = root_resolved
+        try:
+            for part in subdir_rel.parts[:-1]:
+                current = current / part
+                if not current.exists():
+                    current.mkdir()
+                    created_parents.append(current)
+
+            _, overlay_dir = _check_overlay_target(target_root, subdir_rel)
+            collision = _find_existing_case_insensitive_collision(root_resolved, subdir_rel)
+            if collision is not None or overlay_dir.exists():
+                target_label = (
+                    collision.relative_to(root_resolved)
+                    if collision is not None
+                    else overlay_dir.relative_to(root_resolved)
+                )
+                print(
+                    f"Warning: skipping missing-overlay placeholder: existing path collides at "
+                    f"{target_label}",
+                    file=sys.stderr,
+                )
+                _cleanup_created_parents(created_parents)
+                return False
+
+            os.rename(stage_dir, overlay_dir)
+        except Exception:
+            _cleanup_created_parents(created_parents)
+            raise
+    return True
+
+
 def check_main_dir(main_dir: Path) -> None:
     """Refuse to assemble a site whose main content is missing or collides with previews."""
     if not (main_dir / "index.html").is_file():
@@ -638,6 +775,7 @@ def assemble_site(
     overlay_subdir: str = DEFAULT_OVERLAY_SUBDIR,
     overlay_default_branch: bool = False,
     default_branch: str = "",
+    overlay_missing_message: str = "",
 ) -> list[dict[str, Any]]:
     """Copy main_dir unchanged into output_dir and add eligible previews under pr/<number>/."""
     check_main_dir(main_dir)
@@ -645,6 +783,9 @@ def assemble_site(
     validated_overlay_artifact = ""
     validated_overlay_subdir: PurePosixPath | None = None
     validated_default_branch = ""
+    validated_missing_message = validate_overlay_missing_message(overlay_missing_message)
+    if validated_missing_message and not overlay_wf:
+        raise ValueError("--overlay-missing-message requires --overlay-workflow")
     if overlay_wf:
         validated_overlay_artifact = validate_overlay_artifact(overlay_artifact)
         validated_overlay_subdir = validate_overlay_subdir(overlay_subdir)
@@ -708,6 +849,20 @@ def assemble_site(
                         f"artifact {validated_overlay_artifact} for {head_sha[:7]}",
                         file=sys.stderr,
                     )
+                    if validated_missing_message:
+                        wrote = write_missing_overlay_page(
+                            pr_dir,
+                            validated_overlay_subdir,
+                            repo=repo,
+                            message=validated_missing_message,
+                            context_label=f"PR #{number} ({head_sha[:7]})",
+                            stage_parent=overlay_stage_parent,
+                        )
+                        if wrote:
+                            print(
+                                f"Wrote missing-overlay placeholder for PR #{number} "
+                                f"-> pr/{number}/{validated_overlay_subdir}/index.html"
+                            )
                 else:
                     replace_overlay_subdir(
                         pr_dir,
@@ -765,6 +920,20 @@ def assemble_site(
                         f"for {validated_default_branch}",
                         file=sys.stderr,
                     )
+                    if validated_missing_message:
+                        wrote = write_missing_overlay_page(
+                            output_dir,
+                            validated_overlay_subdir,
+                            repo=repo,
+                            message=validated_missing_message,
+                            context_label=validated_default_branch,
+                            stage_parent=overlay_stage_parent,
+                        )
+                        if wrote:
+                            print(
+                                f"Wrote missing-overlay placeholder for {validated_default_branch} "
+                                f"-> {validated_overlay_subdir}/index.html"
+                            )
                 else:
                     overlay_run, overlay_url = found
                     overlay_sha = str(overlay_run.get("head_sha") or "")
@@ -1001,6 +1170,15 @@ def main(argv: list[str] | None = None) -> int:
         default="",
         help="Default branch name required when --overlay-default-branch is set",
     )
+    assemble.add_argument(
+        "--overlay-missing-message",
+        default="",
+        help=(
+            "Optional plain-text message (<= 500 chars, no internal control chars or newlines; "
+            "whitespace-only disables; requires --overlay-workflow; use --overlay-missing-message=... "
+            "for leading dashes) rendered at <overlay-subdir>/index.html when no matching overlay exists"
+        ),
+    )
 
     release = sub.add_parser("resolve-release", help="Resolve the latest published release")
     release.add_argument("--repo", required=True, help="owner/repo")
@@ -1077,6 +1255,7 @@ def main(argv: list[str] | None = None) -> int:
         overlay_subdir=args.overlay_subdir,
         overlay_default_branch=args.overlay_default_branch,
         default_branch=args.default_branch,
+        overlay_missing_message=args.overlay_missing_message,
     )
     return 0
 
