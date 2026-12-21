@@ -15,7 +15,7 @@ docker run --rm --user "$(id -u):$(id -g)" \
   -e HOME=/tmp -e UV_CACHE_DIR=/tmp/uv-cache -e UV_LINK_MODE=copy \
   -e UV_PROJECT_ENVIRONMENT=/tmp/docs-venv \
   -v "$PWD:/workspace" -v "$docs_venv:/tmp/docs-venv" -w /workspace \
-  ghcr.io/living-proof-labs/browser-development:1.0.1 task setup
+  ghcr.io/living-proof-labs/browser-development:1.0.3 task setup
 example=$(mktemp -d)
 cp -R templates/manual/. "$example/"
 mkdir -p "$example/docs/assets"
@@ -24,7 +24,7 @@ docker run --rm --network none --user "$(id -u):$(id -g)" \
   -e HOME=/tmp -e XDG_CACHE_HOME=/tmp/xdg-cache -e XDG_CONFIG_HOME=/tmp/xdg-config \
   -e PATH=/tmp/docs-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
   -v "$example:/workspace" -v "$docs_venv:/tmp/docs-venv:ro" -w /workspace \
-  ghcr.io/living-proof-labs/browser-development:1.0.1 \
+  ghcr.io/living-proof-labs/browser-development:1.0.3 \
   sh -ec 'zensical build --clean -f mkdocs.yml && python check.py'
 ```
 

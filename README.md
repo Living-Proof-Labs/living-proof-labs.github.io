@@ -37,7 +37,7 @@ still builds.
 ## Build and review
 
 Host prerequisites: Docker, Git and Task 3.54.0. The published
-`ghcr.io/living-proof-labs/browser-development:1.0.1` image supplies Python
+`ghcr.io/living-proof-labs/browser-development:1.0.3` image supplies Python
 3.12, uv 0.13.15, Task 3.54.0, Node 24 and Playwright Chromium; `task setup`
 installs the locked Python packages from `uv.lock` (`zensical` 0.1.6 and
 `playwright` 1.66.0).
@@ -49,12 +49,12 @@ docker run --rm --user "$(id -u):$(id -g)" \
   -e HOME=/tmp -e UV_CACHE_DIR=/tmp/uv-cache -e UV_LINK_MODE=copy \
   -e UV_PROJECT_ENVIRONMENT=/tmp/docs-venv \
   -v "$PWD:/workspace" -v "$docs_venv:/tmp/docs-venv" -w /workspace \
-  ghcr.io/living-proof-labs/browser-development:1.0.1 task setup
+  ghcr.io/living-proof-labs/browser-development:1.0.3 task setup
 docker run --rm --network none --user "$(id -u):$(id -g)" \
   -e HOME=/tmp -e XDG_CACHE_HOME=/tmp/xdg-cache -e XDG_CONFIG_HOME=/tmp/xdg-config \
   -e UV_PROJECT_ENVIRONMENT=/tmp/docs-venv \
   -v "$PWD:/workspace" -v "$docs_venv:/tmp/docs-venv:ro" -w /workspace \
-  ghcr.io/living-proof-labs/browser-development:1.0.1 task verify
+  ghcr.io/living-proof-labs/browser-development:1.0.3 task verify
 ```
 
 This host command is for Linux Docker hosts. The prepared development container
