@@ -68,7 +68,7 @@ jobs:
             -v "$PWD:/workspace" \
             -v "$RUNNER_TEMP/docs-venv:/tmp/docs-venv" \
             -w /workspace \
-            ghcr.io/living-proof-labs/browser-development:1.0.0@sha256:aa708cf799bdf204b32305d888f8880992f13428ea51bdca03fa06126070ccb4 \
+            ghcr.io/living-proof-labs/browser-development:1.0.1@sha256:e46c0db78312c2e71906148907dcbbc94abad9901c804652422eaa40bb060048 \
             task setup
       - name: Verify this main commit unversioned, without network access
         run: |
@@ -82,7 +82,7 @@ jobs:
             -v "$PWD:/workspace" \
             -v "$RUNNER_TEMP/docs-venv:/tmp/docs-venv:ro" \
             -w /workspace \
-            ghcr.io/living-proof-labs/browser-development:1.0.0@sha256:aa708cf799bdf204b32305d888f8880992f13428ea51bdca03fa06126070ccb4 \
+            ghcr.io/living-proof-labs/browser-development:1.0.1@sha256:e46c0db78312c2e71906148907dcbbc94abad9901c804652422eaa40bb060048 \
             task verify
   # Pull requests and the workflow_dispatch retry build from `version`. A main push
   # builds only after `release` published v<version> at github.sha, from its outputs.
@@ -139,7 +139,7 @@ jobs:
             -v "$PWD:/workspace" \
             -v "$RUNNER_TEMP/docs-venv:/tmp/docs-venv" \
             -w /workspace \
-            ghcr.io/living-proof-labs/browser-development:1.0.0@sha256:aa708cf799bdf204b32305d888f8880992f13428ea51bdca03fa06126070ccb4 \
+            ghcr.io/living-proof-labs/browser-development:1.0.1@sha256:e46c0db78312c2e71906148907dcbbc94abad9901c804652422eaa40bb060048 \
             task setup
       - name: Stage the checkout theme for the example manual
         if: github.event_name == 'pull_request'
@@ -162,7 +162,7 @@ jobs:
             -v "$RUNNER_TEMP/theme-example:/workspace" \
             -v "$RUNNER_TEMP/docs-venv:/tmp/docs-venv:ro" \
             -w /workspace \
-            ghcr.io/living-proof-labs/browser-development:1.0.0@sha256:aa708cf799bdf204b32305d888f8880992f13428ea51bdca03fa06126070ccb4 \
+            ghcr.io/living-proof-labs/browser-development:1.0.1@sha256:e46c0db78312c2e71906148907dcbbc94abad9901c804652422eaa40bb060048 \
             sh -ec 'zensical build --clean -f mkdocs.yml && python check.py'
       - name: Build and verify candidate without network access
         run: |
@@ -176,7 +176,7 @@ jobs:
             -v "$PWD:/workspace" \
             -v "$RUNNER_TEMP/docs-venv:/tmp/docs-venv:ro" \
             -w /workspace \
-            ghcr.io/living-proof-labs/browser-development:1.0.0@sha256:aa708cf799bdf204b32305d888f8880992f13428ea51bdca03fa06126070ccb4 \
+            ghcr.io/living-proof-labs/browser-development:1.0.1@sha256:e46c0db78312c2e71906148907dcbbc94abad9901c804652422eaa40bb060048 \
             task verify
       - name: Bind verified site bytes to this publisher revision and run
         id: seal
