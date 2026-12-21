@@ -1,6 +1,6 @@
 {
   "name": "Root documentation",
-  "image": "ghcr.io/living-proof-labs/browser-development:1.0.1@sha256:e46c0db78312c2e71906148907dcbbc94abad9901c804652422eaa40bb060048",
+  "image": "ghcr.io/living-proof-labs/browser-development:1.0.3@sha256:0eac858b6dc0cfeb6217e2337e079aa5dfd0d0e285c55e566a3c46cf87acecbc",
   "workspaceFolder": "/workspace",
   "workspaceMount": "source=${localWorkspaceFolder},target=/workspace,type=bind",
   "containerEnv": {
