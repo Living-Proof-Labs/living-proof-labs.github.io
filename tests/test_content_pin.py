@@ -41,8 +41,8 @@ def make_content_repo(repo, *, tag='v1.0.0', tag_on_branch_only=False):
     return commit
 
 
-REVIEWED_SOURCE = 'c5d0ffdf2345d9beadc702c5aada6522e852c2d8'
-REVIEWED_DIGEST = '0f9812962f8bdebdeb3f65986d7bc4923434a811f0148ef750d846870574bf48'
+REVIEWED_SOURCE = 'a22c612c328c8c2da738a0de7c5958dc917e379d'
+REVIEWED_DIGEST = '989124ed939b0c3982e890cfe356a8b404a033aaaccba1b18492869b994f4349'
 
 
 class CommittedLock(unittest.TestCase):
@@ -62,7 +62,7 @@ class CommittedLock(unittest.TestCase):
             'repository': 'Living-Proof-Labs/.github',
             'commit': REVIEWED_SOURCE,
             'manifest_sha256': REVIEWED_DIGEST,
-            'release_tag': 'v1.16.17',
+            'release_tag': 'v1.16.21',
         })
         self.assertNotIn('tag', lock)
 
