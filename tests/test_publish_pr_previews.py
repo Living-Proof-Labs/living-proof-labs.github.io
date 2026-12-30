@@ -2218,6 +2218,10 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
             "overlay-missing-message",
             "allow-missing-release-bundle",
             "release-bundle-wait-seconds",
+            "rebuild-missing-release-bundle",
+            "static-dirs",
+            "python-version",
+            "task-version",
             "artifact-name",
             "include-hidden-files",
         ):
@@ -2228,6 +2232,11 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
         self.assertEqual(action["inputs"]["overlay-default-branch"]["default"], "false")
         self.assertEqual(action["inputs"]["overlay-missing-message"]["default"], "")
         self.assertEqual(action["inputs"]["allow-missing-release-bundle"]["default"], "false")
+        self.assertEqual(action["inputs"]["release-bundle-wait-seconds"]["default"], "300")
+        self.assertEqual(action["inputs"]["rebuild-missing-release-bundle"]["default"], "auto")
+        self.assertEqual(action["inputs"]["static-dirs"]["default"], "docs/reports docs/static")
+        self.assertEqual(action["inputs"]["python-version"]["default"], "3.12")
+        self.assertEqual(action["inputs"]["task-version"]["default"], "3.54.0")
         self.assertEqual(
             action["inputs"]["artifact-name"]["default"],
             "github-pages-${{ github.run_attempt }}",
@@ -2241,8 +2250,12 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
         self.assertEqual(wf_inputs["overlay-subdir"]["default"], "reports")
         self.assertEqual(wf_inputs["overlay-default-branch"]["default"], "false")
         self.assertEqual(wf_inputs["overlay-missing-message"]["default"], "")
+        self.assertEqual(wf_inputs["release-bundle-wait-seconds"]["default"], "300")
 
         steps = action["runs"]["steps"]
+        restore_idx = next(i for i, s in enumerate(steps) if s.get("id") == "restore")
+        assemble_idx = next(i for i, s in enumerate(steps) if s.get("id") == "assemble")
+        self.assertLess(restore_idx, assemble_idx)
         upload_idx = next(i for i, s in enumerate(steps) if s.get("id") == "upload")
         self.assertEqual(steps[upload_idx]["if"], "steps.assemble.outputs.published == 'true'")
         self.assertEqual(steps[upload_idx]["with"]["name"], "${{ inputs.artifact-name }}")
@@ -2277,10 +2290,61 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
         for s in publish_steps[release_idx + 1 : publish_steps.index(assemble_step)]:
             self.assertIn("inputs.release-workflow == ''", s["if"])
 
+    @staticmethod
+    def _parse_kv(path: Path) -> dict[str, str]:
+        result: dict[str, str] = {}
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if "=" in line:
+                key, value = line.split("=", 1)
+                result[key] = value
+        return result
+
+    def _run_action_scripts(
+        self,
+        restore_script: str,
+        assemble_script: str,
+        env: dict[str, str],
+        tmp_dir: Path,
+        tag: str,
+    ) -> tuple[subprocess.CompletedProcess[str], dict[str, str], subprocess.CompletedProcess[str] | None, dict[str, str]]:
+        restore_out = tmp_dir / f"restore-{tag}.txt"
+        restore_out.write_text("", encoding="utf-8")
+        restore_proc = subprocess.run(
+            ["bash", "-c", restore_script],
+            env={**env, "GITHUB_OUTPUT": str(restore_out)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        restore_vals = self._parse_kv(restore_out)
+        if restore_proc.returncode != 0:
+            return restore_proc, restore_vals, None, {}
+        should_assemble = (
+            "true"
+            if restore_vals.get("ready") == "true" or restore_vals.get("should-rebuild") == "true"
+            else "false"
+        )
+        assemble_out = tmp_dir / f"assemble-{tag}.txt"
+        assemble_out.write_text("", encoding="utf-8")
+        assemble_proc = subprocess.run(
+            ["bash", "-c", assemble_script],
+            env={
+                **env,
+                "GITHUB_OUTPUT": str(assemble_out),
+                "SHOULD_ASSEMBLE": should_assemble,
+                "MAIN_DIR": restore_vals.get("main-dir", env.get("MAIN_DIR", "")),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return restore_proc, restore_vals, assemble_proc, self._parse_kv(assemble_out)
+
     def test_action_assemble_script_sets_published_output_correctly(self) -> None:
         root = Path(__file__).resolve().parents[1]
         action = yaml.safe_load((root / ".github/actions/publish-pr-previews/action.yml").read_text())
-        script = next(s["run"] for s in action["runs"]["steps"] if s.get("id") == "assemble")
+        restore_script = next(s["run"] for s in action["runs"]["steps"] if s.get("id") == "restore")
+        assemble_script = next(s["run"] for s in action["runs"]["steps"] if s.get("id") == "assemble")
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
@@ -2291,9 +2355,13 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
                 "from pathlib import Path\n"
                 "cmd = sys.argv[1]\n"
                 "if cmd == 'restore-release':\n"
+                "    if os.environ.get('STUB_RESTORE_ARGS_FILE'):\n"
+                "        Path(os.environ['STUB_RESTORE_ARGS_FILE']).write_text(json.dumps(sys.argv[1:]))\n"
                 "    if os.environ.get('STUB_RESTORE_FAIL'):\n"
                 "        raise SystemExit(1)\n"
                 "    restored = os.environ['STUB_RESTORED']\n"
+                "    if restored == 'false' and '--allow-missing' not in sys.argv:\n"
+                "        raise SystemExit(3)\n"
                 "    Path(os.environ['GITHUB_OUTPUT']).write_text(f'restored={restored}\\n')\n"
                 "elif cmd == 'assemble':\n"
                 "    if os.environ.get('STUB_ASSEMBLE_SHOULD_FAIL'):\n"
@@ -2304,13 +2372,13 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
                 "    Path(out).mkdir(parents=True, exist_ok=True)\n",
                 encoding="utf-8",
             )
-            for stub_restored, expected_published in (("false", "published=false\n"), ("true", "published=true\n")):
-                out_file = tmp_dir / f"out-{stub_restored}.txt"
-                out_file.write_text("", encoding="utf-8")
+            runner_temp = tmp_dir / "runner-temp"
+            runner_temp.mkdir()
+            for stub_restored, expected_published in (("false", "false"), ("true", "true")):
                 args_file = tmp_dir / f"args-{stub_restored}.json"
                 env = {
                     **os.environ,
-                    "GITHUB_OUTPUT": str(out_file),
+                    "RUNNER_TEMP": str(runner_temp),
                     "GITHUB_TOKEN": "tok",
                     "ACTION_PATH": str(stub_dir),
                     "MAIN_DIR": str(tmp_dir / f"main-{stub_restored}"),
@@ -2322,21 +2390,106 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
                     "RELEASE_TAG": "v1.8.0",
                     "RELEASE_COMMIT": SHA_A,
                     "ALLOW_MISSING_RELEASE_BUNDLE": "true",
-                    "RELEASE_BUNDLE_WAIT_SECONDS": "120",
+                    "RELEASE_BUNDLE_WAIT_SECONDS": "300",
+                    "REBUILD_MISSING_RELEASE_BUNDLE": "auto",
                     "STUB_RESTORED": stub_restored,
                     "STUB_ARGS_FILE": str(args_file),
                     **({"STUB_ASSEMBLE_SHOULD_FAIL": "1"} if stub_restored == "false" else {}),
                 }
-                proc = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, check=False)
-                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-                self.assertEqual(out_file.read_text(encoding="utf-8"), expected_published)
+                r_proc, r_vals, a_proc, a_vals = self._run_action_scripts(
+                    restore_script, assemble_script, env, tmp_dir, f"basic-{stub_restored}"
+                )
+                self.assertEqual(r_proc.returncode, 0, msg=r_proc.stderr)
+                assert a_proc is not None
+                self.assertEqual(a_proc.returncode, 0, msg=a_proc.stderr)
+                self.assertEqual(a_vals.get("published"), expected_published)
+                self.assertEqual(r_vals.get("should-rebuild"), "false")
                 if stub_restored == "true":
                     self.assertFalse(
                         any(a.startswith("--overlay-workflow") for a in json.loads(args_file.read_text(encoding="utf-8")))
                     )
 
+            for label, allow_missing, rebuild_mode, stub_restored, expect_rc, expect_ready, expect_rebuild, expect_allow_flag in (
+                ("auto_strict_missing_rebuilds", "false", "auto", "false", 0, "false", "true", True),
+                ("auto_strict_restored_no_rebuild", "false", "auto", "true", 0, "true", "false", True),
+                ("auto_allow_missing_skips", "true", "auto", "false", 0, "false", "false", True),
+                ("true_overrides_allow_missing", "true", "true", "false", 0, "false", "true", True),
+                ("true_restored_no_rebuild", "true", "true", "true", 0, "true", "false", True),
+                ("false_strict_fails", "false", "false", "false", 3, None, None, False),
+                ("false_allow_missing_skips", "true", "false", "false", 0, "false", "false", True),
+            ):
+                with self.subTest(rebuild_case=label):
+                    restore_args_file = tmp_dir / f"rargs-{label}.json"
+                    restore_out = tmp_dir / f"rout-{label}.txt"
+                    restore_out.write_text("", encoding="utf-8")
+                    env = {
+                        **os.environ,
+                        "RUNNER_TEMP": str(runner_temp),
+                        "GITHUB_OUTPUT": str(restore_out),
+                        "GITHUB_TOKEN": "tok",
+                        "ACTION_PATH": str(stub_dir),
+                        "MAIN_DIR": str(tmp_dir / f"main-{label}"),
+                        "TARGET_REPO": REPO,
+                        "DEFAULT_BRANCH": "main",
+                        "RELEASE_WORKFLOW": "release.yml",
+                        "RELEASE_TAG": "v1.8.0",
+                        "RELEASE_COMMIT": SHA_A,
+                        "ALLOW_MISSING_RELEASE_BUNDLE": allow_missing,
+                        "RELEASE_BUNDLE_WAIT_SECONDS": "300",
+                        "REBUILD_MISSING_RELEASE_BUNDLE": rebuild_mode,
+                        "STUB_RESTORED": stub_restored,
+                        "STUB_RESTORE_ARGS_FILE": str(restore_args_file),
+                    }
+                    proc = subprocess.run(["bash", "-c", restore_script], env=env, capture_output=True, text=True, check=False)
+                    self.assertEqual(proc.returncode, expect_rc, msg=proc.stderr)
+                    rargs = json.loads(restore_args_file.read_text(encoding="utf-8"))
+                    self.assertEqual("--allow-missing" in rargs, expect_allow_flag)
+                    if expect_rc == 0:
+                        vals = self._parse_kv(restore_out)
+                        self.assertEqual(vals.get("ready"), expect_ready)
+                        self.assertEqual(vals.get("should-rebuild"), expect_rebuild)
+                        if expect_rebuild == "true":
+                            self.assertEqual(vals.get("main-dir"), str(runner_temp / "lpl-rebuilt-release-manual"))
+                        else:
+                            self.assertEqual(vals.get("main-dir"), str(tmp_dir / f"main-{label}"))
+
+            for bad_label, bad_rebuild, bad_tag, bad_commit, expected_err in (
+                ("invalid_rebuild_mode", "maybe", "v1.8.0", SHA_A, "Invalid rebuild-missing-release-bundle"),
+                ("invalid_release_tag", "auto", "1.8.0", SHA_A, "Invalid release-tag"),
+                ("invalid_release_commit", "auto", "v1.8.0", "main", "Invalid release-commit"),
+            ):
+                with self.subTest(bad_release_case=bad_label):
+                    out_f = tmp_dir / f"bad-{bad_label}.txt"
+                    out_f.write_text("", encoding="utf-8")
+                    proc = subprocess.run(
+                        ["bash", "-c", restore_script],
+                        env={
+                            **os.environ,
+                            "RUNNER_TEMP": str(runner_temp),
+                            "GITHUB_OUTPUT": str(out_f),
+                            "GITHUB_TOKEN": "tok",
+                            "ACTION_PATH": str(stub_dir),
+                            "MAIN_DIR": str(tmp_dir / f"main-{bad_label}"),
+                            "TARGET_REPO": REPO,
+                            "DEFAULT_BRANCH": "main",
+                            "RELEASE_WORKFLOW": "release.yml",
+                            "RELEASE_TAG": bad_tag,
+                            "RELEASE_COMMIT": bad_commit,
+                            "ALLOW_MISSING_RELEASE_BUNDLE": "false",
+                            "RELEASE_BUNDLE_WAIT_SECONDS": "300",
+                            "REBUILD_MISSING_RELEASE_BUNDLE": bad_rebuild,
+                            "STUB_RESTORED": "false",
+                        },
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn(expected_err, proc.stderr)
+                    self.assertEqual(out_f.read_text(encoding="utf-8"), "")
+
             for label, ov_wf, ov_art, ov_sub, ov_default, release_wf, stub_restored, expected_pub, expected_tail in (
-                ("whitespace_skipped", "   \t ", "", "", "", "", "true", "published=true\n", None),
+                ("whitespace_skipped", "   \t ", "", "", "", "", "true", "true", None),
                 (
                     "defaults",
                     "scenarios.yml",
@@ -2345,7 +2498,7 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
                     "false",
                     "",
                     "true",
-                    "published=true\n",
+                    "true",
                     [
                         "--overlay-workflow=scenarios.yml",
                         "--overlay-artifact=pr-preview-reports",
@@ -2360,7 +2513,7 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
                     "  ",
                     "",
                     "true",
-                    "published=true\n",
+                    "true",
                     [
                         "--overlay-workflow=scenarios.yml",
                         "--overlay-artifact=my-reports",
@@ -2375,7 +2528,7 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
                     " true ",
                     "",
                     "true",
-                    "published=true\n",
+                    "true",
                     [
                         "--overlay-workflow=scenarios.yml",
                         "--overlay-artifact=pr-preview-reports",
@@ -2392,7 +2545,7 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
                     "true",
                     "release.yml",
                     "true",
-                    "published=true\n",
+                    "true",
                     [
                         "--overlay-workflow=scenarios.yml",
                         "--overlay-artifact=pr-preview-reports",
@@ -2409,45 +2562,43 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
                     "true",
                     "release.yml",
                     "false",
-                    "published=false\n",
+                    "false",
                     None,
                 ),
             ):
                 with self.subTest(overlay_case=label):
-                    overlay_out = tmp_dir / f"out-overlay-{label}.txt"
-                    overlay_out.write_text("", encoding="utf-8")
                     overlay_args = tmp_dir / f"args-overlay-{label}.json"
-                    overlay_proc = subprocess.run(
-                        ["bash", "-c", script],
-                        env={
-                            **os.environ,
-                            "GITHUB_OUTPUT": str(overlay_out),
-                            "GITHUB_TOKEN": "tok",
-                            "ACTION_PATH": str(stub_dir),
-                            "MAIN_DIR": str(tmp_dir / f"main-overlay-{label}"),
-                            "OUTPUT_DIR": str(tmp_dir / f"site-overlay-{label}"),
-                            "PREVIEW_WORKFLOW": "manual.yml",
-                            "OVERLAY_WORKFLOW": ov_wf,
-                            "OVERLAY_ARTIFACT": ov_art,
-                            "OVERLAY_SUBDIR": ov_sub,
-                            "OVERLAY_DEFAULT_BRANCH": ov_default,
-                            "TARGET_REPO": REPO,
-                            "DEFAULT_BRANCH": "main",
-                            "RELEASE_WORKFLOW": release_wf,
-                            "RELEASE_TAG": "v1.8.0" if release_wf else "",
-                            "RELEASE_COMMIT": SHA_A if release_wf else "",
-                            "ALLOW_MISSING_RELEASE_BUNDLE": "true" if release_wf else "false",
-                            "RELEASE_BUNDLE_WAIT_SECONDS": "120",
-                            "STUB_RESTORED": stub_restored,
-                            "STUB_ARGS_FILE": str(overlay_args),
-                        },
-                        capture_output=True,
-                        text=True,
-                        check=False,
+                    env = {
+                        **os.environ,
+                        "RUNNER_TEMP": str(runner_temp),
+                        "GITHUB_TOKEN": "tok",
+                        "ACTION_PATH": str(stub_dir),
+                        "MAIN_DIR": str(tmp_dir / f"main-overlay-{label}"),
+                        "OUTPUT_DIR": str(tmp_dir / f"site-overlay-{label}"),
+                        "PREVIEW_WORKFLOW": "manual.yml",
+                        "OVERLAY_WORKFLOW": ov_wf,
+                        "OVERLAY_ARTIFACT": ov_art,
+                        "OVERLAY_SUBDIR": ov_sub,
+                        "OVERLAY_DEFAULT_BRANCH": ov_default,
+                        "TARGET_REPO": REPO,
+                        "DEFAULT_BRANCH": "main",
+                        "RELEASE_WORKFLOW": release_wf,
+                        "RELEASE_TAG": "v1.8.0" if release_wf else "",
+                        "RELEASE_COMMIT": SHA_A if release_wf else "",
+                        "ALLOW_MISSING_RELEASE_BUNDLE": "true" if release_wf else "false",
+                        "RELEASE_BUNDLE_WAIT_SECONDS": "300",
+                        "REBUILD_MISSING_RELEASE_BUNDLE": "auto",
+                        "STUB_RESTORED": stub_restored,
+                        "STUB_ARGS_FILE": str(overlay_args),
+                    }
+                    r_proc, _, a_proc, a_vals = self._run_action_scripts(
+                        restore_script, assemble_script, env, tmp_dir, f"overlay-{label}"
                     )
-                    self.assertEqual(overlay_proc.returncode, 0, msg=overlay_proc.stderr)
-                    self.assertEqual(overlay_out.read_text(encoding="utf-8"), expected_pub)
-                    if expected_pub == "published=false\n":
+                    self.assertEqual(r_proc.returncode, 0, msg=r_proc.stderr)
+                    assert a_proc is not None
+                    self.assertEqual(a_proc.returncode, 0, msg=a_proc.stderr)
+                    self.assertEqual(a_vals.get("published"), expected_pub)
+                    if expected_pub == "false":
                         self.assertFalse(overlay_args.exists())
                         continue
                     parsed_args = json.loads(overlay_args.read_text(encoding="utf-8"))
@@ -2470,18 +2621,15 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
                     bad_out = tmp_dir / f"out-bad-{bad_label}.txt"
                     bad_out.write_text("", encoding="utf-8")
                     bad_proc = subprocess.run(
-                        ["bash", "-c", script],
+                        ["bash", "-c", restore_script],
                         env={
                             **os.environ,
+                            "RUNNER_TEMP": str(runner_temp),
                             "GITHUB_OUTPUT": str(bad_out),
                             "GITHUB_TOKEN": "tok",
                             "ACTION_PATH": str(stub_dir),
                             "MAIN_DIR": str(tmp_dir / f"main-bad-{bad_label}"),
-                            "OUTPUT_DIR": str(tmp_dir / f"site-bad-{bad_label}"),
-                            "PREVIEW_WORKFLOW": "manual.yml",
                             "OVERLAY_WORKFLOW": ov_wf,
-                            "OVERLAY_ARTIFACT": "pr-preview-reports",
-                            "OVERLAY_SUBDIR": "scenarios",
                             "OVERLAY_DEFAULT_BRANCH": ov_default,
                             "TARGET_REPO": REPO,
                             "DEFAULT_BRANCH": default_branch,
@@ -2489,7 +2637,8 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
                             "RELEASE_TAG": "v1.8.0" if release_wf else "",
                             "RELEASE_COMMIT": SHA_A if release_wf else "",
                             "ALLOW_MISSING_RELEASE_BUNDLE": "true" if release_wf else "false",
-                            "RELEASE_BUNDLE_WAIT_SECONDS": "120",
+                            "RELEASE_BUNDLE_WAIT_SECONDS": "300",
+                            "REBUILD_MISSING_RELEASE_BUNDLE": "auto",
                             "STUB_RESTORED": "false",
                         },
                         capture_output=True,
@@ -2504,24 +2653,100 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
             fail_out.write_text("", encoding="utf-8")
             fail_env = {
                 **os.environ,
+                "RUNNER_TEMP": str(runner_temp),
                 "GITHUB_OUTPUT": str(fail_out),
                 "GITHUB_TOKEN": "tok",
                 "ACTION_PATH": str(stub_dir),
                 "MAIN_DIR": str(tmp_dir / "main-fail"),
-                "OUTPUT_DIR": str(tmp_dir / "site-fail"),
-                "PREVIEW_WORKFLOW": "pr-manual.yml",
                 "TARGET_REPO": REPO,
                 "DEFAULT_BRANCH": "main",
                 "RELEASE_WORKFLOW": "release.yml",
                 "RELEASE_TAG": "v1.8.0",
                 "RELEASE_COMMIT": SHA_A,
                 "ALLOW_MISSING_RELEASE_BUNDLE": "false",
-                "RELEASE_BUNDLE_WAIT_SECONDS": "120",
+                "RELEASE_BUNDLE_WAIT_SECONDS": "300",
+                "REBUILD_MISSING_RELEASE_BUNDLE": "false",
                 "STUB_RESTORE_FAIL": "1",
             }
-            fail_proc = subprocess.run(["bash", "-c", script], env=fail_env, capture_output=True, text=True, check=False)
+            fail_proc = subprocess.run(["bash", "-c", restore_script], env=fail_env, capture_output=True, text=True, check=False)
             self.assertNotEqual(fail_proc.returncode, 0)
             self.assertEqual(fail_out.read_text(encoding="utf-8"), "")
+
+    def test_verify_release_dir_cli_and_rebuild_tag_guard(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        action = yaml.safe_load((root / ".github/actions/publish-pr-previews/action.yml").read_text())
+        rebuild_step = next(
+            s for s in action["runs"]["steps"] if s.get("name") == "Rebuild release manual from exact release tag"
+        )
+        self.assertEqual(rebuild_step["if"], "steps.restore.outputs.should-rebuild == 'true'")
+        self.assertEqual(rebuild_step["working-directory"], ".lpl-release-manual-src")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root_tmp = Path(tmp)
+            good = root_tmp / "good"
+            good.mkdir()
+            (good / "index.html").write_text("<h1>v1.8.0</h1>", encoding="utf-8")
+            (good / "build.json").write_text(
+                json.dumps({"edition": "release", "version": "1.8.0", "source_commit": SHA_A}),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {}, clear=True):
+                rc = publish_pr_previews.main([
+                    "verify-release-dir",
+                    "--tag", "v1.8.0",
+                    "--commit", SHA_A,
+                    "--target", str(good),
+                ])
+            self.assertEqual(rc, 0)
+
+            bad_version = root_tmp / "bad-version"
+            bad_version.mkdir()
+            (bad_version / "index.html").write_text("<h1>v9.9.9</h1>", encoding="utf-8")
+            (bad_version / "build.json").write_text(
+                json.dumps({"edition": "release", "version": "9.9.9", "source_commit": SHA_A}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "identity does not match"):
+                publish_pr_previews.verify_release_manual_dir(bad_version, "v1.8.0", SHA_A)
+
+            bad_edition = root_tmp / "bad-edition"
+            bad_edition.mkdir()
+            (bad_edition / "index.html").write_text("<h1>dev</h1>", encoding="utf-8")
+            (bad_edition / "build.json").write_text(
+                json.dumps({"edition": "preview", "version": "1.8.0", "source_commit": SHA_A}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "identity does not match"):
+                publish_pr_previews.verify_release_manual_dir(bad_edition, "v1.8.0", SHA_A)
+
+            repo_dir = root_tmp / "repo"
+            repo_dir.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo_dir, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo_dir, check=True)
+            (repo_dir / "README.md").write_text("hello\n", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=repo_dir, check=True)
+            subprocess.run(["git", "commit", "-m", "initial"], cwd=repo_dir, check=True, capture_output=True)
+            subprocess.run(["git", "tag", "v1.8.0"], cwd=repo_dir, check=True)
+            actual_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_dir, text=True).strip()
+            self.assertNotEqual(actual_sha, SHA_A)
+            proc = subprocess.run(
+                ["bash", "-c", rebuild_step["run"]],
+                cwd=repo_dir,
+                env={
+                    **os.environ,
+                    "ACTION_PATH": str(root / ".github/actions/publish-pr-previews"),
+                    "RELEASE_TAG": "v1.8.0",
+                    "RELEASE_COMMIT": SHA_A,
+                    "INPUT_STATIC_DIRS": "docs/reports docs/static",
+                    "REBUILT_DIR": str(root_tmp / "out"),
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("does not resolve to expected release commit", proc.stderr)
 
 
 class OverlayMissingMessageTests(unittest.TestCase):
@@ -2696,7 +2921,8 @@ class OverlayMissingMessageTests(unittest.TestCase):
     def test_cli_and_action_forward_overlay_missing_message(self) -> None:
         root = Path(__file__).resolve().parents[1]
         action = yaml.safe_load((root / ".github/actions/publish-pr-previews/action.yml").read_text())
-        script = next(s["run"] for s in action["runs"]["steps"] if s.get("id") == "assemble")
+        restore_script = next(s["run"] for s in action["runs"]["steps"] if s.get("id") == "restore")
+        assemble_script = next(s["run"] for s in action["runs"]["steps"] if s.get("id") == "assemble")
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
@@ -2714,12 +2940,13 @@ class OverlayMissingMessageTests(unittest.TestCase):
             out_file = tmp_dir / "out.txt"
             out_file.write_text("", encoding="utf-8")
             proc = subprocess.run(
-                ["bash", "-c", script],
+                ["bash", "-c", assemble_script],
                 env={
                     **os.environ,
                     "GITHUB_OUTPUT": str(out_file),
                     "GITHUB_TOKEN": "tok",
                     "ACTION_PATH": str(stub_dir),
+                    "SHOULD_ASSEMBLE": "true",
                     "MAIN_DIR": str(tmp_dir / "main"),
                     "OUTPUT_DIR": str(tmp_dir / "site"),
                     "PREVIEW_WORKFLOW": "verify.yml",
@@ -2730,11 +2957,6 @@ class OverlayMissingMessageTests(unittest.TestCase):
                     "OVERLAY_MISSING_MESSAGE": "  --leading-dash message  ",
                     "TARGET_REPO": REPO,
                     "DEFAULT_BRANCH": "main",
-                    "RELEASE_WORKFLOW": "",
-                    "RELEASE_TAG": "",
-                    "RELEASE_COMMIT": "",
-                    "ALLOW_MISSING_RELEASE_BUNDLE": "false",
-                    "RELEASE_BUNDLE_WAIT_SECONDS": "120",
                     "STUB_ARGS_FILE": str(args_file),
                 },
                 capture_output=True,
@@ -2748,16 +2970,15 @@ class OverlayMissingMessageTests(unittest.TestCase):
             bad_out = tmp_dir / "bad.txt"
             bad_out.write_text("", encoding="utf-8")
             bad_proc = subprocess.run(
-                ["bash", "-c", script],
+                ["bash", "-c", restore_script],
                 env={
                     **os.environ,
                     "GITHUB_OUTPUT": str(bad_out),
                     "GITHUB_TOKEN": "tok",
                     "ACTION_PATH": str(stub_dir),
                     "MAIN_DIR": str(tmp_dir / "main2"),
-                    "OUTPUT_DIR": str(tmp_dir / "site2"),
-                    "PREVIEW_WORKFLOW": "verify.yml",
                     "OVERLAY_WORKFLOW": "",
+                    "OVERLAY_DEFAULT_BRANCH": "false",
                     "OVERLAY_MISSING_MESSAGE": "Unavailable",
                     "TARGET_REPO": REPO,
                     "DEFAULT_BRANCH": "main",
@@ -2765,7 +2986,8 @@ class OverlayMissingMessageTests(unittest.TestCase):
                     "RELEASE_TAG": "",
                     "RELEASE_COMMIT": "",
                     "ALLOW_MISSING_RELEASE_BUNDLE": "false",
-                    "RELEASE_BUNDLE_WAIT_SECONDS": "120",
+                    "RELEASE_BUNDLE_WAIT_SECONDS": "300",
+                    "REBUILD_MISSING_RELEASE_BUNDLE": "auto",
                     "STUB_ARGS_FILE": str(args_file),
                 },
                 capture_output=True,
@@ -2977,6 +3199,7 @@ class OverlayMissingMessageTests(unittest.TestCase):
                     "GITHUB_OUTPUT": str(out_file),
                     "GITHUB_TOKEN": "tok",
                     "ACTION_PATH": str(stub_dir),
+                    "SHOULD_ASSEMBLE": "true",
                     "MAIN_DIR": str(tmp_dir / "main-ws"),
                     "OUTPUT_DIR": str(tmp_dir / "site-ws"),
                     "PREVIEW_WORKFLOW": "verify.yml",
@@ -2984,11 +3207,6 @@ class OverlayMissingMessageTests(unittest.TestCase):
                     "OVERLAY_MISSING_MESSAGE": "   \t  ",
                     "TARGET_REPO": REPO,
                     "DEFAULT_BRANCH": "main",
-                    "RELEASE_WORKFLOW": "",
-                    "RELEASE_TAG": "",
-                    "RELEASE_COMMIT": "",
-                    "ALLOW_MISSING_RELEASE_BUNDLE": "false",
-                    "RELEASE_BUNDLE_WAIT_SECONDS": "120",
                     "STUB_ARGS_FILE": str(args_file),
                 },
                 capture_output=True,
@@ -3008,6 +3226,7 @@ class OverlayMissingMessageTests(unittest.TestCase):
                     "GITHUB_OUTPUT": str(out_file),
                     "GITHUB_TOKEN": "tok",
                     "ACTION_PATH": str(stub_dir),
+                    "SHOULD_ASSEMBLE": "true",
                     "MAIN_DIR": str(tmp_dir / "main-sp"),
                     "OUTPUT_DIR": str(tmp_dir / "site-sp"),
                     "PREVIEW_WORKFLOW": "verify.yml",
@@ -3018,11 +3237,6 @@ class OverlayMissingMessageTests(unittest.TestCase):
                     "OVERLAY_MISSING_MESSAGE": special,
                     "TARGET_REPO": REPO,
                     "DEFAULT_BRANCH": "main",
-                    "RELEASE_WORKFLOW": "",
-                    "RELEASE_TAG": "",
-                    "RELEASE_COMMIT": "",
-                    "ALLOW_MISSING_RELEASE_BUNDLE": "false",
-                    "RELEASE_BUNDLE_WAIT_SECONDS": "120",
                     "STUB_ARGS_FILE": str(args_file),
                 },
                 capture_output=True,

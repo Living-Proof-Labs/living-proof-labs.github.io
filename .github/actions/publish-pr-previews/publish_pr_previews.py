@@ -1009,6 +1009,22 @@ def _is_run_completed(run: dict[str, Any]) -> bool:
     return run.get("status") == "completed" or run.get("conclusion") is not None
 
 
+def verify_release_manual_dir(target: Path, tag: str, commit: str) -> None:
+    """Verify target contains a release manual matching the exact semver tag and commit."""
+    match = RELEASE_TAG.fullmatch(tag)
+    if not match or not SHA.fullmatch(commit):
+        raise ValueError("Invalid identity for the release manual")
+    check_main_dir(target)
+    build = json.loads((target / "build.json").read_text(encoding="utf-8"))
+    if (
+        not isinstance(build, dict)
+        or build.get("edition") != "release"
+        or build.get("version") != match.group(1)
+        or build.get("source_commit") != commit
+    ):
+        raise ValueError("Release bundle identity does not match its tag and commit")
+
+
 def restore_release(
     *,
     repo: str,
@@ -1098,15 +1114,7 @@ def restore_release(
                 try:
                     with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
                         safe_extract_tar_bytes(zf.read("artifact.tar"), target)
-                    check_main_dir(target)
-                    build = json.loads((target / "build.json").read_text(encoding="utf-8"))
-                    if (
-                        not isinstance(build, dict)
-                        or build.get("edition") != "release"
-                        or build.get("version") != match.group(1)
-                        or build.get("source_commit") != commit
-                    ):
-                        raise ValueError("Release bundle identity does not match its tag and commit")
+                    verify_release_manual_dir(target, tag, commit)
                 except Exception:
                     shutil.rmtree(target, ignore_errors=True)
                     raise
@@ -1205,7 +1213,20 @@ def main(argv: list[str] | None = None) -> int:
         help="Exit 0 with restored=false when the release bundle is missing or expired",
     )
 
+    verify_dir = sub.add_parser(
+        "verify-release-dir",
+        help="Verify a built release manual directory matches the exact tag and commit",
+    )
+    verify_dir.add_argument("--tag", required=True)
+    verify_dir.add_argument("--commit", required=True)
+    verify_dir.add_argument("--target", required=True, type=Path)
+
     args = parser.parse_args(argv)
+    if args.command == "verify-release-dir":
+        verify_release_manual_dir(args.target, args.tag, args.commit)
+        print(f"Verified release manual directory at {args.target} for {args.tag}")
+        return 0
+
     token = os.environ.get("GITHUB_TOKEN", "")
     if not token:
         print("GITHUB_TOKEN environment variable is required", file=sys.stderr)

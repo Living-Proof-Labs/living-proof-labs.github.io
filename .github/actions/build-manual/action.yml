@@ -7,7 +7,7 @@ inputs:
   release-retention-days:
     description: Days to retain the exact Pages bundle for preview republishing.
     required: false
-    default: '1'
+    default: '90'
   mode:
     description: Build mode ('preview' or 'release').
     required: false

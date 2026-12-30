@@ -237,8 +237,10 @@ PR; no `pull_request_target` trigger is used. Pin the caller to a commit of this
 repository; the shared workflow pins its own helper actions to a commit of this
 repository too, so changing a helper means a follow-up bump of that pin.
 
-When `release-workflow` is set, `.github/actions/publish-pr-previews` waits up to
-`release-bundle-wait-seconds` (default `120`) for an active release workflow run
+`.github/actions/build-manual` retains each release Pages bundle for
+`release-retention-days` (default `90`). When `release-workflow` is set,
+`.github/actions/publish-pr-previews` waits up to
+`release-bundle-wait-seconds` (default `300`) for an active release workflow run
 on the release commit to upload its Pages bundle, and settles same-run readback
 by `artifact-name` before returning. Both `.github/actions/publish-pr-previews`
 (`artifact-name`) and `.github/actions/deploy-pages` (`artifact_name`) default
@@ -248,7 +250,13 @@ Callers overriding `artifact-name` pass the same attempt-scoped name (such as
 `github-pages-${{ github.run_attempt }}`) via `artifact-name` to upload and
 `artifact_name` to deploy, and avoid uploading a differently named Pages artifact
 separately so readback settling covers the deployed artifact and reruns never
-collide. Callers can set
+collide. When the release bundle is missing or expired,
+`rebuild-missing-release-bundle` controls the fallback: `'auto'` (default)
+checks out the exact `release-tag` (verified against `release-commit`),
+rebuilds and verifies the released manual with `verify-release-dir` when
+`allow-missing-release-bundle` is `'false'`, and leaves GitHub Pages unchanged
+when `allow-missing-release-bundle` is `'true'`. Set `'true'` to always rebuild
+from the exact release tag, or `'false'` to never rebuild. Callers can set
 `allow-missing-release-bundle: 'true'` so missing or expired release bundles
 leave GitHub Pages unchanged cleanly instead of failing. When enabled, `output-dir`
 is not populated if `steps.<id>.outputs.published != 'true'`, so callers must gate

@@ -45,7 +45,7 @@ on:
         description: Maximum seconds to wait for an active release workflow to upload its Pages bundle.
         required: false
         type: string
-        default: '120'
+        default: '300'
       python-version:
         description: Python version to provision via setup-uv.
         required: false
