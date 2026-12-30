@@ -61,6 +61,15 @@ inputs:
       are never overwritten.
     required: false
     default: ''
+  overlay-allow-partial:
+    description: >-
+      When 'true' and overlay-workflow is set, also accept completed same-repo
+      overlay runs whose conclusion is 'failure' (never cancelled or timed_out)
+      only after verifying exact workflow path, ref/SHA, run ID/attempt, and
+      lane accounting (runs.json, <run-id>-<attempt>/lanes.json, recorded run
+      manifests in index.json, and no manufactured verdict on missing lanes).
+    required: false
+    default: 'false'
   release-workflow:
     description: When set, restore the exact release Pages artifact instead of using main-dir.
     required: false
@@ -367,6 +376,7 @@ runs:
         OVERLAY_SUBDIR: ${{ inputs.overlay-subdir }}
         OVERLAY_DEFAULT_BRANCH: ${{ inputs.overlay-default-branch }}
         OVERLAY_MISSING_MESSAGE: ${{ inputs.overlay-missing-message }}
+        OVERLAY_ALLOW_PARTIAL: ${{ inputs.overlay-allow-partial }}
         TARGET_REPO: ${{ github.repository }}
         DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       run: |
@@ -384,6 +394,16 @@ runs:
         overlay_default_branch="${overlay_default_branch%"${overlay_default_branch##*[![:space:]]}"}"
         if [[ -z "$overlay_default_branch" ]]; then
           overlay_default_branch="false"
+        fi
+        overlay_allow_partial="${OVERLAY_ALLOW_PARTIAL:-}"
+        overlay_allow_partial="${overlay_allow_partial#"${overlay_allow_partial%%[![:space:]]*}"}"
+        overlay_allow_partial="${overlay_allow_partial%"${overlay_allow_partial##*[![:space:]]}"}"
+        if [[ -z "$overlay_allow_partial" ]]; then
+          overlay_allow_partial="false"
+        fi
+        if [[ "$overlay_allow_partial" != "true" && "$overlay_allow_partial" != "false" ]]; then
+          echo "overlay-allow-partial must be 'true' or 'false': $overlay_allow_partial" >&2
+          exit 1
         fi
         assemble_args=(
           "--repo=${TARGET_REPO}"
@@ -403,6 +423,9 @@ runs:
             --overlay-default-branch
             "--default-branch=${DEFAULT_BRANCH}"
           )
+        fi
+        if [[ "$overlay_allow_partial" == "true" ]]; then
+          assemble_args+=(--overlay-allow-partial)
         fi
         if [[ -n "$overlay_missing_message" ]]; then
           assemble_args+=(

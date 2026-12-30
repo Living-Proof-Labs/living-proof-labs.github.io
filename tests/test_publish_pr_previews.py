@@ -3438,5 +3438,341 @@ class OverlayMissingMessageTests(unittest.TestCase):
             self.assertIn(f"--overlay-missing-message={special}", parsed_sp)
 
 
+def _make_partial_overlay_zip(
+    *,
+    run_id: str = "900",
+    run_attempt: str = "1",
+    commit: str = "a" * 40,
+    lanes: list[dict[str, str]],
+    recorded_runs: list[str] | None = None,
+    include_lanes_file: bool = True,
+    lanes_file_override: list[dict[str, str]] | None = None,
+    include_index_html: bool = True,
+    extra_files: dict[str, bytes] | None = None,
+) -> bytes:
+    dirname = f"{run_id}-{run_attempt}"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w") as zf:
+        zf.writestr(
+            "runs.json",
+            json.dumps(
+                [
+                    {
+                        "dir": dirname,
+                        "run_id": run_id,
+                        "run_attempt": run_attempt,
+                        "commit": commit,
+                        "lanes": lanes,
+                    }
+                ]
+            ),
+        )
+        if include_index_html:
+            zf.writestr(f"{dirname}/index.html", "<!doctype html><title>Scenarios</title>")
+        if include_lanes_file:
+            zf.writestr(
+                f"{dirname}/lanes.json",
+                json.dumps(lanes if lanes_file_override is None else lanes_file_override),
+            )
+        run_ids = (
+            recorded_runs
+            if recorded_runs is not None
+            else [lane["run_id"] for lane in lanes if lane["status"] == "recorded"]
+        )
+        zf.writestr(
+            f"{dirname}/index.json",
+            json.dumps({"runs": [{"id": rid} for rid in run_ids]}),
+        )
+        for rid in run_ids:
+            zf.writestr(
+                f"{dirname}/runs/{rid}/run.json",
+                json.dumps({"id": rid, "verdict": "PASS"}),
+            )
+            zf.writestr(
+                f"{dirname}/runs/{rid}/video/demo.webm",
+                b"webm-placeholder",
+            )
+        for rel, data in (extra_files or {}).items():
+            zf.writestr(rel, data)
+    return buf.getvalue()
+
+
+def _make_lane(
+    idx: int,
+    *,
+    status: str = "recorded",
+    verdict: str = "PASS",
+    run_id: str | None = None,
+) -> dict[str, str]:
+    resolved_run_id = (
+        run_id if run_id is not None else (f"run-{idx:02d}" if status == "recorded" else "")
+    )
+    return {
+        "robot": "g1",
+        "scenario": f"scenario-{idx:02d}",
+        "world": "hallway",
+        "status": status,
+        "simulator": "gazebo" if status == "recorded" else "",
+        "recorded_robot": "g1" if status == "recorded" else "",
+        "run_id": resolved_run_id,
+        "verdict": "" if status == "missing" else verdict,
+        "reason": "" if status == "recorded" else "Lane did not upload a record.",
+        "job_url": "https://github.com/Living-Proof-Labs/livingproof-sim-gazebo/actions/runs/900",
+    }
+
+
+class PartialOverlayTests(unittest.TestCase):
+    REPO = "Living-Proof-Labs/livingproof-sim-gazebo"
+    SHA = "a" * 40
+
+    def _run(self, **overrides: object) -> dict[str, object]:
+        base: dict[str, object] = {
+            "id": 900,
+            "run_attempt": 1,
+            "head_sha": self.SHA,
+            "head_branch": "main",
+            "event": "workflow_dispatch",
+            "status": "completed",
+            "conclusion": "failure",
+            "path": ".github/workflows/scenarios.yml",
+            "repository": {"full_name": self.REPO},
+            "head_repository": {"full_name": self.REPO},
+        }
+        base.update(overrides)
+        return base
+
+    def test_59_recorded_plus_1_missing_partial_overlay_is_accepted(self) -> None:
+        lanes = [_make_lane(i) for i in range(59)] + [_make_lane(59, status="missing")]
+        archive = _make_partial_overlay_zip(commit=self.SHA, lanes=lanes)
+        run = self._run()
+        self.assertTrue(
+            publish_pr_previews.is_trusted_default_branch_overlay_run(
+                run, self.REPO, "main", allow_partial=True, workflow="scenarios.yml"
+            )
+        )
+        publish_pr_previews.validate_partial_overlay_zip(archive, run=run)
+
+        def get_json(url: str) -> dict[str, object]:
+            if "/workflows/scenarios.yml/runs?" in url:
+                self.assertIn("status=completed", url)
+                return {"workflow_runs": [run]}
+            if "/runs/900/artifacts?" in url:
+                return {
+                    "artifacts": [
+                        {
+                            "id": 50,
+                            "name": "pr-preview-reports",
+                            "expired": False,
+                            "archive_download_url": "https://api.github.com/repos/x/y/artifacts/50/zip",
+                        }
+                    ]
+                }
+            if "/pulls?state=open" in url:
+                return []  # type: ignore[return-value]
+            raise AssertionError(url)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            main_dir = Path(tmp) / "main"
+            main_dir.mkdir()
+            (main_dir / "index.html").write_text("<h1>Manual</h1>", encoding="utf-8")
+            out_dir = Path(tmp) / "site"
+            publish_pr_previews.assemble_site(
+                self.REPO,
+                "verify.yml",
+                main_dir,
+                out_dir,
+                get_json,
+                lambda _url: archive,
+                overlay_workflow="scenarios.yml",
+                overlay_artifact="pr-preview-reports",
+                overlay_subdir="scenarios",
+                overlay_default_branch=True,
+                default_branch="main",
+                overlay_allow_partial=True,
+            )
+            disk_lanes = json.loads((out_dir / "scenarios" / "900-1" / "lanes.json").read_text())
+            self.assertEqual(len(disk_lanes), 60)
+            self.assertEqual(sum(lane["status"] == "recorded" for lane in disk_lanes), 59)
+            missing = [lane for lane in disk_lanes if lane["status"] == "missing"]
+            self.assertEqual(len(missing), 1)
+            self.assertEqual(missing[0]["verdict"], "")
+            self.assertTrue((out_dir / "scenarios" / "900-1" / "runs" / "run-00" / "run.json").is_file())
+            self.assertTrue((out_dir / "scenarios" / "900-1" / "runs" / "run-00" / "video" / "demo.webm").is_file())
+
+    def test_partial_mode_rejects_non_completed_cancelled_timed_out_and_wrong_path(self) -> None:
+        self.assertFalse(
+            publish_pr_previews.is_trusted_default_branch_overlay_run(
+                self._run(), self.REPO, "main", allow_partial=False, workflow="scenarios.yml"
+            )
+        )
+        for bad in (
+            {"status": "in_progress"},
+            {"conclusion": "cancelled"},
+            {"conclusion": "timed_out"},
+            {"conclusion": "skipped"},
+            {"path": ".github/workflows/other.yml"},
+            {"repository": {"full_name": "evil/repo"}},
+            {"head_repository": {"full_name": "evil/repo"}},
+            {"head_branch": "other"},
+            {"event": "push"},
+        ):
+            self.assertFalse(
+                publish_pr_previews.is_trusted_default_branch_overlay_run(
+                    self._run(**bad),
+                    self.REPO,
+                    "main",
+                    allow_partial=True,
+                    workflow="scenarios.yml",
+                ),
+                msg=f"should reject {bad}",
+            )
+
+    def test_validate_partial_overlay_rejects_unrelated_or_tampered_artifacts(self) -> None:
+        run = self._run()
+        good_lanes = [_make_lane(0), _make_lane(1, status="missing")]
+        cases = [
+            ("wrong attempt", _make_partial_overlay_zip(run_attempt="2", commit=self.SHA, lanes=good_lanes)),
+            ("wrong sha", _make_partial_overlay_zip(commit="b" * 40, lanes=good_lanes)),
+            ("missing lanes.json", _make_partial_overlay_zip(commit=self.SHA, lanes=good_lanes, include_lanes_file=False)),
+            (
+                "mismatched lanes.json",
+                _make_partial_overlay_zip(
+                    commit=self.SHA,
+                    lanes=good_lanes,
+                    lanes_file_override=[_make_lane(0)],
+                ),
+            ),
+            (
+                "missing lane has manufactured verdict",
+                _make_partial_overlay_zip(
+                    commit=self.SHA,
+                    lanes=[_make_lane(0), {**_make_lane(1, status="missing"), "verdict": "FAIL"}],
+                ),
+            ),
+            (
+                "recorded lane missing manifest",
+                _make_partial_overlay_zip(commit=self.SHA, lanes=good_lanes, recorded_runs=[]),
+            ),
+            (
+                "error lane without run has PASS verdict",
+                _make_partial_overlay_zip(
+                    commit=self.SHA,
+                    lanes=[_make_lane(0, status="error", verdict="PASS")],
+                ),
+            ),
+            (
+                "missing index.html",
+                _make_partial_overlay_zip(commit=self.SHA, lanes=good_lanes, include_index_html=False),
+            ),
+        ]
+        for label, archive in cases:
+            with self.subTest(label=label):
+                with self.assertRaises(ValueError):
+                    publish_pr_previews.validate_partial_overlay_zip(archive, run=run)
+
+    def test_invalid_newer_failed_artifact_falls_back_to_older_valid_run(self) -> None:
+        bad_run = self._run(id=901)
+        good_run = self._run(id=900, conclusion="success")
+        good_lanes = [_make_lane(0), _make_lane(1, status="missing")]
+        bad_zip = _make_partial_overlay_zip(run_id="901", commit="b" * 40, lanes=good_lanes)
+        good_zip = _make_partial_overlay_zip(run_id="900", commit=self.SHA, lanes=good_lanes)
+        zips = {
+            "https://api.github.com/repos/x/y/artifacts/91/zip": bad_zip,
+            "https://api.github.com/repos/x/y/artifacts/90/zip": good_zip,
+        }
+
+        def get_json(url: str) -> dict[str, object]:
+            if "/workflows/scenarios.yml/runs?" in url:
+                return {"workflow_runs": [bad_run, good_run]}
+            if "/runs/901/artifacts?" in url:
+                return {
+                    "artifacts": [
+                        {
+                            "id": 91,
+                            "name": "pr-preview-reports",
+                            "expired": False,
+                            "archive_download_url": "https://api.github.com/repos/x/y/artifacts/91/zip",
+                        }
+                    ]
+                }
+            if "/runs/900/artifacts?" in url:
+                return {
+                    "artifacts": [
+                        {
+                            "id": 90,
+                            "name": "pr-preview-reports",
+                            "expired": False,
+                            "archive_download_url": "https://api.github.com/repos/x/y/artifacts/90/zip",
+                        }
+                    ]
+                }
+            raise AssertionError(url)
+
+        found = publish_pr_previews._find_default_branch_overlay_run_and_url(
+            get_json,
+            self.REPO,
+            "scenarios.yml",
+            "pr-preview-reports",
+            "main",
+            get_bytes=lambda url: zips[url],
+            allow_partial=True,
+        )
+        self.assertIsNotNone(found)
+        assert found is not None
+        self.assertEqual(found[0]["id"], 900)
+        self.assertEqual(found[2], good_zip)
+
+    def test_action_forwards_overlay_allow_partial_and_rejects_invalid_value(self) -> None:
+        action_path = (
+            Path(__file__).resolve().parent.parent
+            / ".github"
+            / "actions"
+            / "publish-pr-previews"
+            / "action.yml"
+        )
+        action = yaml.safe_load(action_path.read_text(encoding="utf-8"))
+        self.assertEqual(action["inputs"]["overlay-allow-partial"]["default"], "false")
+        assemble_step = next(step for step in action["runs"]["steps"] if step.get("id") == "assemble")
+        script = assemble_step["run"]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            stub_dir = tmp_dir / "stub"
+            stub_dir.mkdir()
+            args_file = tmp_dir / "args.json"
+            (stub_dir / "publish_pr_previews.py").write_text(
+                "import json, os, sys\n"
+                "open(os.environ['STUB_ARGS_FILE'], 'w').write(json.dumps(sys.argv[1:]))\n",
+                encoding="utf-8",
+            )
+            out_file = tmp_dir / "out.txt"
+            base_env = {
+                **os.environ,
+                "GITHUB_OUTPUT": str(out_file),
+                "GITHUB_TOKEN": "tok",
+                "ACTION_PATH": str(stub_dir),
+                "SHOULD_ASSEMBLE": "true",
+                "MAIN_DIR": str(tmp_dir / "main"),
+                "OUTPUT_DIR": str(tmp_dir / "site"),
+                "PREVIEW_WORKFLOW": "verify.yml",
+                "OVERLAY_WORKFLOW": "scenarios.yml",
+                "OVERLAY_ARTIFACT": "pr-preview-reports",
+                "OVERLAY_SUBDIR": "scenarios",
+                "OVERLAY_DEFAULT_BRANCH": "true",
+                "OVERLAY_MISSING_MESSAGE": "",
+                "OVERLAY_ALLOW_PARTIAL": "true",
+                "TARGET_REPO": self.REPO,
+                "DEFAULT_BRANCH": "main",
+                "STUB_ARGS_FILE": str(args_file),
+            }
+            proc = subprocess.run(["bash", "-c", script], env=base_env, capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertIn("--overlay-allow-partial", json.loads(args_file.read_text(encoding="utf-8")))
+
+            bad_env = {**base_env, "OVERLAY_ALLOW_PARTIAL": "maybe"}
+            proc_bad = subprocess.run(["bash", "-c", script], env=bad_env, capture_output=True, text=True, check=False)
+            self.assertNotEqual(proc_bad.returncode, 0)
+            self.assertIn("overlay-allow-partial must be 'true' or 'false'", proc_bad.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

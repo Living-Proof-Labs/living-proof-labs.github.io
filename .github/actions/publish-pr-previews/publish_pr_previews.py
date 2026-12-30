@@ -459,28 +459,236 @@ def is_trusted_preview_run(run: dict[str, Any], repo: str, head_sha: str) -> boo
     )
 
 
-def is_trusted_overlay_run(run: dict[str, Any], repo: str, head_sha: str) -> bool:
-    """An overlay run counts only if it was a successful same-repo dispatch or PR run of this head."""
+def _workflow_path(workflow: str) -> str:
+    cleaned = workflow.strip()
+    if not cleaned:
+        return ""
+    if cleaned.startswith(".github/workflows/"):
+        return cleaned
+    return f".github/workflows/{cleaned}"
+
+
+def _has_matching_workflow_and_repo(run: dict[str, Any], repo: str, workflow: str) -> bool:
+    repository = run.get("repository")
+    if isinstance(repository, dict) and repository.get("full_name") != repo:
+        return False
+    expected_path = _workflow_path(workflow)
+    if expected_path and run.get("path") != expected_path:
+        return False
+    return True
+
+
+def is_trusted_overlay_run(
+    run: dict[str, Any],
+    repo: str,
+    head_sha: str,
+    *,
+    allow_partial: bool = False,
+    workflow: str = "",
+) -> bool:
+    """An overlay run counts only if it was a trusted same-repo dispatch or PR run of this head."""
     head_repo = (run.get("head_repository") or {}).get("full_name")
-    return (
-        run.get("head_sha") == head_sha
-        and run.get("conclusion") == "success"
-        and run.get("event") in OVERLAY_EVENTS
-        and head_repo == repo
-    )
+    if run.get("head_sha") != head_sha or run.get("event") not in OVERLAY_EVENTS or head_repo != repo:
+        return False
+    if allow_partial:
+        return (
+            run.get("status") == "completed"
+            and run.get("conclusion") in ("success", "failure")
+            and _has_matching_workflow_and_repo(run, repo, workflow)
+        )
+    return run.get("conclusion") == "success"
 
 
-def is_trusted_default_branch_overlay_run(run: dict[str, Any], repo: str, branch: str) -> bool:
-    """A default-branch overlay run counts only for a successful same-repo workflow_dispatch on branch."""
+def is_trusted_default_branch_overlay_run(
+    run: dict[str, Any],
+    repo: str,
+    branch: str,
+    *,
+    allow_partial: bool = False,
+    workflow: str = "",
+) -> bool:
+    """A default-branch overlay run counts only for a trusted same-repo workflow_dispatch on branch."""
     head_repo = (run.get("head_repository") or {}).get("full_name")
     head_sha = str(run.get("head_sha") or "")
+    if (
+        run.get("head_branch") != branch
+        or run.get("event") != DEFAULT_BRANCH_OVERLAY_EVENT
+        or head_repo != repo
+        or not SHA.fullmatch(head_sha)
+    ):
+        return False
+    if allow_partial:
+        return (
+            run.get("status") == "completed"
+            and run.get("conclusion") in ("success", "failure")
+            and _has_matching_workflow_and_repo(run, repo, workflow)
+        )
+    return run.get("conclusion") == "success"
+
+
+_PARTIAL_LANE_STATUSES = frozenset({"recorded", "error", "missing"})
+_PARTIAL_LANE_FIELDS = (
+    "robot",
+    "scenario",
+    "world",
+    "status",
+    "simulator",
+    "recorded_robot",
+    "run_id",
+    "verdict",
+    "reason",
+    "job_url",
+)
+_POS_INT_STR = re.compile(r"^[1-9][0-9]*$")
+
+
+def _no_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key {key!r} in overlay metadata")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant {token!r} in overlay metadata")
+
+
+def _load_strict_json_file(path: Path) -> Any:
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"Missing required overlay file: {path.name}")
+    try:
+        return json.loads(
+            path.read_text(encoding="utf-8"),
+            object_pairs_hook=_no_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid JSON in overlay file {path.name}: {exc}") from exc
+
+
+def _is_safe_run_id(value: str) -> bool:
     return (
-        run.get("head_branch") == branch
-        and run.get("conclusion") == "success"
-        and run.get("event") == DEFAULT_BRANCH_OVERLAY_EVENT
-        and head_repo == repo
-        and bool(SHA.fullmatch(head_sha))
+        bool(value)
+        and value not in (".", "..")
+        and "/" not in value
+        and "\\" not in value
+        and "\x00" not in value
     )
+
+
+def validate_partial_overlay_zip(zip_bytes: bytes, *, run: dict[str, Any]) -> None:
+    """Independently verify overlay archive identity, lane accounting, and recorded manifests."""
+    run_id = str(run.get("id") or "")
+    attempt_raw = run.get("run_attempt")
+    attempt = str(int(attempt_raw)) if attempt_raw is not None else "1"
+    head_sha = str(run.get("head_sha") or "")
+    if not _POS_INT_STR.fullmatch(run_id) or not _POS_INT_STR.fullmatch(attempt) or not SHA.fullmatch(head_sha):
+        raise ValueError("Overlay workflow run is missing valid id, run_attempt, or head_sha")
+    expected_dir = f"{run_id}-{attempt}"
+
+    with tempfile.TemporaryDirectory(prefix="partial-overlay-check-") as stage:
+        stage_root = Path(stage).resolve()
+        extract_overlay_from_zip(zip_bytes, stage_root)
+
+        runs_meta = _load_strict_json_file(stage_root / "runs.json")
+        if not isinstance(runs_meta, list) or not runs_meta:
+            raise ValueError("Overlay runs.json must be a non-empty list")
+        matches = [
+            entry
+            for entry in runs_meta
+            if isinstance(entry, dict) and str(entry.get("dir") or "") == expected_dir
+        ]
+        if len(matches) != 1:
+            raise ValueError(f"Overlay runs.json must contain exactly one entry for {expected_dir}")
+        entry = matches[0]
+        if str(entry.get("run_id") or "") != run_id:
+            raise ValueError(f"Overlay entry run_id mismatch for {expected_dir}")
+        if str(entry.get("run_attempt") or "") != attempt:
+            raise ValueError(f"Overlay entry run_attempt mismatch for {expected_dir}")
+        if entry.get("commit") != head_sha:
+            raise ValueError(f"Overlay entry commit mismatch for {expected_dir}")
+
+        entry_lanes = entry.get("lanes")
+        if not isinstance(entry_lanes, list) or not entry_lanes:
+            raise ValueError(f"Overlay entry {expected_dir} must carry non-empty lane accounting")
+
+        dispatch_dir = stage_root / expected_dir
+        if dispatch_dir.is_symlink() or not dispatch_dir.is_dir():
+            raise ValueError(f"Overlay missing dispatch directory {expected_dir}")
+        index_html = dispatch_dir / "index.html"
+        if index_html.is_symlink() or not index_html.is_file():
+            raise ValueError(f"Overlay missing {expected_dir}/index.html")
+        disk_lanes = _load_strict_json_file(dispatch_dir / "lanes.json")
+        if disk_lanes != entry_lanes:
+            raise ValueError(f"Overlay {expected_dir}/lanes.json does not match runs.json lanes")
+
+        seen_lanes: set[tuple[str, str]] = set()
+        indexed_run_ids: set[str] | None = None
+        for lane in entry_lanes:
+            if not isinstance(lane, dict):
+                raise ValueError("Overlay lane record must be an object")
+            for field in _PARTIAL_LANE_FIELDS:
+                if not isinstance(lane.get(field), str):
+                    raise ValueError(f"Overlay lane record has invalid {field!r}")
+            robot = lane["robot"]
+            scenario = lane["scenario"]
+            if not robot or not scenario:
+                raise ValueError("Overlay lane record must identify robot and scenario")
+            key = (robot, scenario)
+            if key in seen_lanes:
+                raise ValueError(f"Duplicate overlay lane record for {robot}/{scenario}")
+            seen_lanes.add(key)
+
+            status = lane["status"]
+            if status not in _PARTIAL_LANE_STATUSES:
+                raise ValueError(f"Overlay lane {robot}/{scenario} has invalid status {status!r}")
+            lane_run_id = lane["run_id"]
+            verdict = lane["verdict"]
+            if status == "missing":
+                if lane_run_id or verdict:
+                    raise ValueError(
+                        f"Missing overlay lane {robot}/{scenario} must not carry a run_id or verdict"
+                    )
+            elif status == "recorded":
+                if not _is_safe_run_id(lane_run_id):
+                    raise ValueError(f"Recorded overlay lane {robot}/{scenario} has invalid run_id")
+                if indexed_run_ids is None:
+                    report_index = _load_strict_json_file(dispatch_dir / "index.json")
+                    raw_runs = report_index.get("runs") if isinstance(report_index, dict) else None
+                    if not isinstance(raw_runs, list):
+                        raise ValueError(f"Overlay {expected_dir}/index.json must list runs")
+                    indexed_run_ids = {
+                        str(item.get("id"))
+                        for item in raw_runs
+                        if isinstance(item, dict) and isinstance(item.get("id"), str)
+                    }
+                if lane_run_id not in indexed_run_ids:
+                    raise ValueError(
+                        f"Recorded overlay lane {robot}/{scenario} run {lane_run_id} missing from index.json"
+                    )
+                run_doc_path = dispatch_dir / "runs" / lane_run_id / "run.json"
+                run_doc = _load_strict_json_file(run_doc_path)
+                if not isinstance(run_doc, dict) or run_doc.get("id") != lane_run_id:
+                    raise ValueError(
+                        f"Recorded overlay lane {robot}/{scenario} has invalid run.json for {lane_run_id}"
+                    )
+            elif status == "error":
+                if not lane_run_id:
+                    if verdict not in ("", "ERROR"):
+                        raise ValueError(
+                            f"Error overlay lane {robot}/{scenario} without run_id must not carry verdict {verdict!r}"
+                        )
+                else:
+                    if not _is_safe_run_id(lane_run_id):
+                        raise ValueError(f"Error overlay lane {robot}/{scenario} has invalid run_id")
+                    run_doc_path = dispatch_dir / "runs" / lane_run_id / "run.json"
+                    run_doc = _load_strict_json_file(run_doc_path)
+                    if not isinstance(run_doc, dict) or run_doc.get("id") != lane_run_id:
+                        raise ValueError(
+                            f"Error overlay lane {robot}/{scenario} has invalid run.json for {lane_run_id}"
+                        )
 
 
 def _is_https_url(url: str) -> bool:
@@ -493,7 +701,10 @@ def _find_overlay_artifact_in_runs(
     repo: str,
     artifact_name: str,
     candidates: list[dict[str, Any]],
-) -> tuple[dict[str, Any], str] | None:
+    *,
+    get_bytes: GetBytes | None = None,
+    validate_partial: bool = False,
+) -> tuple[dict[str, Any], str, bytes | None] | None:
     encoded_artifact = urllib.parse.quote(artifact_name, safe="")
     seen_run_ids: set[int] = set()
     for run in sorted(
@@ -519,7 +730,30 @@ def _find_overlay_artifact_in_runs(
             if isinstance(download_url, str):
                 cleaned_url = download_url.strip()
                 if _is_https_url(cleaned_url):
-                    return run, cleaned_url
+                    if validate_partial:
+                        if get_bytes is None:
+                            raise ValueError("get_bytes is required to validate partial overlay artifacts")
+                        try:
+                            zip_bytes = get_bytes(cleaned_url)
+                            validate_partial_overlay_zip(zip_bytes, run=run)
+                        except (
+                            urllib.error.URLError,
+                            ValueError,
+                            zipfile.BadZipFile,
+                            zipfile.LargeZipFile,
+                            tarfile.TarError,
+                            zlib.error,
+                            EOFError,
+                            OSError,
+                        ) as exc:
+                            print(
+                                f"Warning: rejecting invalid overlay artifact {artifact_name} "
+                                f"from run {run_id}: {exc}",
+                                file=sys.stderr,
+                            )
+                            continue
+                        return run, cleaned_url, zip_bytes
+                    return run, cleaned_url, None
     return None
 
 
@@ -544,24 +778,73 @@ def find_preview_artifact_url(
     return None
 
 
-def find_overlay_artifact_url(
-    get_json: GetJson, repo: str, workflow: str, artifact_name: str, head_sha: str
-) -> str | None:
-    """Return the archive URL of the newest valid overlay artifact for exactly head_sha."""
+def _find_overlay_artifact_with_bytes(
+    get_json: GetJson,
+    repo: str,
+    workflow: str,
+    artifact_name: str,
+    head_sha: str,
+    *,
+    get_bytes: GetBytes | None = None,
+    allow_partial: bool = False,
+) -> tuple[dict[str, Any], str, bytes | None] | None:
     encoded_workflow = urllib.parse.quote(workflow, safe="")
+    status = "completed" if allow_partial else "success"
     runs_url = (
         f"{API}/repos/{repo}/actions/workflows/{encoded_workflow}/runs"
-        f"?head_sha={head_sha}&status=success"
+        f"?head_sha={head_sha}&status={status}"
     )
     runs = paginate(get_json, runs_url, "workflow_runs")
-    candidates = [run for run in runs if is_trusted_overlay_run(run, repo, head_sha)]
-    found = _find_overlay_artifact_in_runs(get_json, repo, artifact_name, candidates)
+    candidates = [
+        run
+        for run in runs
+        if is_trusted_overlay_run(
+            run, repo, head_sha, allow_partial=allow_partial, workflow=workflow
+        )
+    ]
+    return _find_overlay_artifact_in_runs(
+        get_json,
+        repo,
+        artifact_name,
+        candidates,
+        get_bytes=get_bytes,
+        validate_partial=allow_partial,
+    )
+
+
+def find_overlay_artifact_url(
+    get_json: GetJson,
+    repo: str,
+    workflow: str,
+    artifact_name: str,
+    head_sha: str,
+    *,
+    get_bytes: GetBytes | None = None,
+    allow_partial: bool = False,
+) -> str | None:
+    """Return the archive URL of the newest valid overlay artifact for exactly head_sha."""
+    found = _find_overlay_artifact_with_bytes(
+        get_json,
+        repo,
+        workflow,
+        artifact_name,
+        head_sha,
+        get_bytes=get_bytes,
+        allow_partial=allow_partial,
+    )
     return found[1] if found is not None else None
 
 
 def _find_default_branch_overlay_run_and_url(
-    get_json: GetJson, repo: str, workflow: str, artifact_name: str, branch: str
-) -> tuple[dict[str, Any], str] | None:
+    get_json: GetJson,
+    repo: str,
+    workflow: str,
+    artifact_name: str,
+    branch: str,
+    *,
+    get_bytes: GetBytes | None = None,
+    allow_partial: bool = False,
+) -> tuple[dict[str, Any], str, bytes | None] | None:
     """Scan default-branch workflow_dispatch runs newest-page-first and stop at the first valid artifact.
 
     Unlike head_sha queries, default-branch run history grows without bound, so eager
@@ -569,17 +852,29 @@ def _find_default_branch_overlay_run_and_url(
     """
     encoded_workflow = urllib.parse.quote(workflow, safe="")
     encoded_branch = urllib.parse.quote(branch, safe="")
+    status = "completed" if allow_partial else "success"
     base_url = (
         f"{API}/repos/{repo}/actions/workflows/{encoded_workflow}/runs"
-        f"?branch={encoded_branch}&event={DEFAULT_BRANCH_OVERLAY_EVENT}&status=success"
+        f"?branch={encoded_branch}&event={DEFAULT_BRANCH_OVERLAY_EVENT}&status={status}"
     )
     for page in range(1, MAX_PAGES + 1):
         data = get_json(f"{base_url}&per_page={PAGE_SIZE}&page={page}")
         batch = data.get("workflow_runs", [])
         candidates = [
-            run for run in batch if is_trusted_default_branch_overlay_run(run, repo, branch)
+            run
+            for run in batch
+            if is_trusted_default_branch_overlay_run(
+                run, repo, branch, allow_partial=allow_partial, workflow=workflow
+            )
         ]
-        found = _find_overlay_artifact_in_runs(get_json, repo, artifact_name, candidates)
+        found = _find_overlay_artifact_in_runs(
+            get_json,
+            repo,
+            artifact_name,
+            candidates,
+            get_bytes=get_bytes,
+            validate_partial=allow_partial,
+        )
         if found is not None:
             return found
         if len(batch) < PAGE_SIZE:
@@ -593,10 +888,25 @@ def _find_default_branch_overlay_run_and_url(
 
 
 def find_default_branch_overlay_artifact_url(
-    get_json: GetJson, repo: str, workflow: str, artifact_name: str, branch: str
+    get_json: GetJson,
+    repo: str,
+    workflow: str,
+    artifact_name: str,
+    branch: str,
+    *,
+    get_bytes: GetBytes | None = None,
+    allow_partial: bool = False,
 ) -> str | None:
     """Return the archive URL of the newest valid workflow_dispatch overlay artifact on branch."""
-    found = _find_default_branch_overlay_run_and_url(get_json, repo, workflow, artifact_name, branch)
+    found = _find_default_branch_overlay_run_and_url(
+        get_json,
+        repo,
+        workflow,
+        artifact_name,
+        branch,
+        get_bytes=get_bytes,
+        allow_partial=allow_partial,
+    )
     return found[1] if found is not None else None
 
 
@@ -779,6 +1089,7 @@ def assemble_site(
     overlay_default_branch: bool = False,
     default_branch: str = "",
     overlay_missing_message: str = "",
+    overlay_allow_partial: bool = False,
 ) -> list[dict[str, Any]]:
     """Copy main_dir unchanged into output_dir and add eligible previews under pr/<number>/."""
     check_main_dir(main_dir)
@@ -789,6 +1100,8 @@ def assemble_site(
     validated_missing_message = validate_overlay_missing_message(overlay_missing_message)
     if validated_missing_message and not overlay_wf:
         raise ValueError("--overlay-missing-message requires --overlay-workflow")
+    if overlay_allow_partial and not overlay_wf:
+        raise ValueError("--overlay-allow-partial requires --overlay-workflow")
     if overlay_wf:
         validated_overlay_artifact = validate_overlay_artifact(overlay_artifact)
         validated_overlay_subdir = validate_overlay_subdir(overlay_subdir)
@@ -843,12 +1156,19 @@ def assemble_site(
 
         if overlay_wf and validated_overlay_subdir is not None:
             try:
-                overlay_url = find_overlay_artifact_url(
-                    get_json, repo, overlay_wf, validated_overlay_artifact, head_sha
+                found_pr_overlay = _find_overlay_artifact_with_bytes(
+                    get_json,
+                    repo,
+                    overlay_wf,
+                    validated_overlay_artifact,
+                    head_sha,
+                    get_bytes=get_bytes,
+                    allow_partial=overlay_allow_partial,
                 )
-                if overlay_url is None:
+                if found_pr_overlay is None:
+                    qualifier = "completed" if overlay_allow_partial else "successful"
                     print(
-                        f"Skipping overlay for PR #{number}: no successful {overlay_wf} "
+                        f"Skipping overlay for PR #{number}: no {qualifier} {overlay_wf} "
                         f"artifact {validated_overlay_artifact} for {head_sha[:7]}",
                         file=sys.stderr,
                     )
@@ -867,10 +1187,11 @@ def assemble_site(
                                 f"-> pr/{number}/{validated_overlay_subdir}/index.html"
                             )
                 else:
+                    _pr_overlay_run, overlay_url, preloaded_bytes = found_pr_overlay
                     replace_overlay_subdir(
                         pr_dir,
                         validated_overlay_subdir,
-                        get_bytes(overlay_url),
+                        preloaded_bytes if preloaded_bytes is not None else get_bytes(overlay_url),
                         stage_parent=overlay_stage_parent,
                     )
                     print(
@@ -915,10 +1236,13 @@ def assemble_site(
                     overlay_wf,
                     validated_overlay_artifact,
                     validated_default_branch,
+                    get_bytes=get_bytes,
+                    allow_partial=overlay_allow_partial,
                 )
                 if found is None:
+                    qualifier = "completed" if overlay_allow_partial else "successful"
                     print(
-                        f"Skipping default-branch overlay: no successful {overlay_wf} "
+                        f"Skipping default-branch overlay: no {qualifier} {overlay_wf} "
                         f"{DEFAULT_BRANCH_OVERLAY_EVENT} artifact {validated_overlay_artifact} "
                         f"for {validated_default_branch}",
                         file=sys.stderr,
@@ -938,12 +1262,12 @@ def assemble_site(
                                 f"-> {validated_overlay_subdir}/index.html"
                             )
                 else:
-                    overlay_run, overlay_url = found
+                    overlay_run, overlay_url, preloaded_bytes = found
                     overlay_sha = str(overlay_run.get("head_sha") or "")
                     replace_overlay_subdir(
                         output_dir,
                         validated_overlay_subdir,
-                        get_bytes(overlay_url),
+                        preloaded_bytes if preloaded_bytes is not None else get_bytes(overlay_url),
                         stage_parent=overlay_stage_parent,
                         allow_replace=False,
                     )
@@ -1210,6 +1534,15 @@ def main(argv: list[str] | None = None) -> int:
             "for leading dashes) rendered at <overlay-subdir>/index.html when no matching overlay exists"
         ),
     )
+    assemble.add_argument(
+        "--overlay-allow-partial",
+        action="store_true",
+        help=(
+            "Also accept completed same-repository overlay runs whose conclusion is 'failure' "
+            "(never cancelled or timed_out) after validating workflow path, ref/SHA, run ID/attempt, "
+            "and lane accounting"
+        ),
+    )
 
     release = sub.add_parser("resolve-release", help="Resolve the latest published release")
     release.add_argument("--repo", required=True, help="owner/repo")
@@ -1300,6 +1633,7 @@ def main(argv: list[str] | None = None) -> int:
         overlay_default_branch=args.overlay_default_branch,
         default_branch=args.default_branch,
         overlay_missing_message=args.overlay_missing_message,
+        overlay_allow_partial=args.overlay_allow_partial,
     )
     return 0
 
