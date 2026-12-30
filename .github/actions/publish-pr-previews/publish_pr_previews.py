@@ -470,10 +470,10 @@ def _workflow_path(workflow: str) -> str:
 
 def _has_matching_workflow_and_repo(run: dict[str, Any], repo: str, workflow: str) -> bool:
     repository = run.get("repository")
-    if isinstance(repository, dict) and repository.get("full_name") != repo:
+    if not isinstance(repository, dict) or repository.get("full_name") != repo:
         return False
     expected_path = _workflow_path(workflow)
-    if expected_path and run.get("path") != expected_path:
+    if not expected_path or run.get("path") != expected_path:
         return False
     return True
 
@@ -540,6 +540,10 @@ _PARTIAL_LANE_FIELDS = (
     "job_url",
 )
 _POS_INT_STR = re.compile(r"^[1-9][0-9]*$")
+_SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_MAX_PARTIAL_FILES = 10000
+_MAX_PARTIAL_BYTES = 1024 * 1024 * 1024
+_MAX_PARTIAL_JSON_BYTES = 5 * 1024 * 1024
 
 
 def _no_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -558,6 +562,8 @@ def _reject_json_constant(token: str) -> Any:
 def _load_strict_json_file(path: Path) -> Any:
     if path.is_symlink() or not path.is_file():
         raise ValueError(f"Missing required overlay file: {path.name}")
+    if path.stat().st_size > _MAX_PARTIAL_JSON_BYTES:
+        raise ValueError(f"Overlay metadata file exceeds size limit: {path.name}")
     try:
         return json.loads(
             path.read_text(encoding="utf-8"),
@@ -568,38 +574,156 @@ def _load_strict_json_file(path: Path) -> Any:
         raise ValueError(f"Invalid JSON in overlay file {path.name}: {exc}") from exc
 
 
+def _parse_positive_int(value: Any, *, field_name: str, default: int | None = None) -> int:
+    if value is None and default is not None:
+        return default
+    if isinstance(value, bool):
+        raise ValueError(f"Invalid {field_name}: boolean is not allowed")
+    if isinstance(value, int):
+        if value < 1:
+            raise ValueError(f"Invalid {field_name}: must be positive")
+        return value
+    if isinstance(value, str) and _POS_INT_STR.fullmatch(value):
+        return int(value)
+    raise ValueError(f"Invalid {field_name}: {value!r}")
+
+
 def _is_safe_run_id(value: str) -> bool:
-    return (
-        bool(value)
-        and value not in (".", "..")
-        and "/" not in value
-        and "\\" not in value
-        and "\x00" not in value
-    )
+    return bool(_SAFE_RUN_ID_RE.fullmatch(value))
 
 
-def validate_partial_overlay_zip(zip_bytes: bytes, *, run: dict[str, Any]) -> None:
+def _check_run_manifest(dispatch_dir: Path, run_id: str) -> dict[str, Any]:
+    runs_root = dispatch_dir / "runs"
+    if runs_root.is_symlink() or not runs_root.is_dir():
+        raise ValueError(f"Overlay missing valid runs directory for {run_id}")
+    run_dir = runs_root / run_id
+    if run_dir.is_symlink() or not run_dir.is_dir():
+        raise ValueError(f"Overlay missing valid run directory for {run_id}")
+    runs_resolved = runs_root.resolve()
+    run_dir_resolved = run_dir.resolve()
+    if run_dir_resolved.parent != runs_resolved:
+        raise ValueError(f"Overlay run directory escapes runs/: {run_id}")
+    run_doc = _load_strict_json_file(run_dir / "run.json")
+    if not isinstance(run_doc, dict) or run_doc.get("id") != run_id:
+        raise ValueError(f"Overlay has invalid run.json for {run_id}")
+    return run_doc
+
+
+def _extract_partial_overlay_bounded(zip_bytes: bytes, target_dir: Path) -> None:
+    """Extract overlay zip/tar safely with duplicate-member rejection and size/file bounds."""
+    target_root = target_dir.resolve()
+    target_root.mkdir(parents=True, exist_ok=True)
+    seen_paths: set[str] = set()
+    file_count = 0
+    total_bytes = 0
+
+    def _record_member(name: str, is_dir: bool) -> None:
+        normalized = str(PurePosixPath(name))
+        if not is_dir:
+            if normalized in seen_paths:
+                raise ValueError(f"Duplicate archive entry in partial overlay: {normalized}")
+            seen_paths.add(normalized)
+
+    def _copy_bounded(src: Any, dest_path: Path, member_name: str) -> None:
+        nonlocal file_count, total_bytes
+        file_count += 1
+        if file_count > _MAX_PARTIAL_FILES:
+            raise ValueError(f"Partial overlay exceeds {_MAX_PARTIAL_FILES} files")
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(dest_path, "wb") as out_f:
+            while True:
+                chunk = src.read(65536)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > _MAX_PARTIAL_BYTES:
+                    raise ValueError(
+                        f"Partial overlay exceeds {_MAX_PARTIAL_BYTES} extracted bytes ({member_name})"
+                    )
+                out_f.write(chunk)
+
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+        infos = zf.infolist()
+        if not infos:
+            raise ValueError("Overlay artifact zip is empty")
+        if len(infos) == 1 and infos[0].filename == "pr-preview.tar":
+            mode = infos[0].external_attr >> 16
+            file_type = stat.S_IFMT(mode)
+            if file_type not in (0, stat.S_IFREG) or infos[0].is_dir():
+                raise ValueError("Unsafe pr-preview.tar entry in overlay archive")
+            if infos[0].file_size > _MAX_PARTIAL_BYTES:
+                raise ValueError("Wrapped pr-preview.tar exceeds extracted byte limit")
+            tar_buf = bytearray()
+            with zf.open(infos[0], "r") as tar_stream:
+                while True:
+                    chunk = tar_stream.read(65536)
+                    if not chunk:
+                        break
+                    tar_buf.extend(chunk)
+                    if len(tar_buf) > _MAX_PARTIAL_BYTES:
+                        raise ValueError("Wrapped pr-preview.tar exceeds extracted byte limit")
+            with tarfile.open(fileobj=io.BytesIO(tar_buf), mode="r:*") as tf:
+                for member in tf.getmembers():
+                    if member.issym() or member.islnk():
+                        raise ValueError(f"Unsafe link in archive: {member.name}")
+                    if not (member.isreg() or member.isdir()):
+                        raise ValueError(f"Unsupported archive entry type: {member.name}")
+                    dest_path = _validate_archive_member_path(
+                        member.name, target_root, is_dir=member.isdir()
+                    )
+                    _record_member(member.name, member.isdir())
+                    if member.isdir():
+                        dest_path.mkdir(parents=True, exist_ok=True)
+                    else:
+                        extracted = tf.extractfile(member)
+                        if extracted is None:
+                            raise ValueError(f"Could not read file from archive: {member.name}")
+                        with extracted:
+                            _copy_bounded(extracted, dest_path, member.name)
+        else:
+            for info in infos:
+                mode = info.external_attr >> 16
+                if stat.S_ISLNK(mode):
+                    raise ValueError(f"Unsafe symlink in archive: {info.filename}")
+                file_type = stat.S_IFMT(mode)
+                if file_type not in (0, stat.S_IFREG, stat.S_IFDIR):
+                    raise ValueError(f"Unsupported archive entry type: {info.filename}")
+                is_dir = info.is_dir() or file_type == stat.S_IFDIR
+                dest_path = _validate_archive_member_path(info.filename, target_root, is_dir=is_dir)
+                _record_member(info.filename, is_dir)
+                if is_dir:
+                    dest_path.mkdir(parents=True, exist_ok=True)
+                else:
+                    with zf.open(info, "r") as extracted:
+                        _copy_bounded(extracted, dest_path, info.filename)
+    if file_count == 0:
+        raise ValueError("Overlay artifact archive contains no files")
+
+
+def validate_partial_overlay_zip(
+    zip_bytes: bytes, *, run: dict[str, Any], stage_parent: Path | None = None
+) -> None:
     """Independently verify overlay archive identity, lane accounting, and recorded manifests."""
-    run_id = str(run.get("id") or "")
-    attempt_raw = run.get("run_attempt")
-    attempt = str(int(attempt_raw)) if attempt_raw is not None else "1"
+    run_id_int = _parse_positive_int(run.get("id"), field_name="run.id")
+    attempt_int = _parse_positive_int(run.get("run_attempt"), field_name="run.run_attempt", default=1)
+    run_id = str(run_id_int)
+    attempt = str(attempt_int)
     head_sha = str(run.get("head_sha") or "")
-    if not _POS_INT_STR.fullmatch(run_id) or not _POS_INT_STR.fullmatch(attempt) or not SHA.fullmatch(head_sha):
-        raise ValueError("Overlay workflow run is missing valid id, run_attempt, or head_sha")
+    if not SHA.fullmatch(head_sha):
+        raise ValueError("Overlay workflow run is missing valid head_sha")
     expected_dir = f"{run_id}-{attempt}"
 
-    with tempfile.TemporaryDirectory(prefix="partial-overlay-check-") as stage:
+    temp_dir_arg = str(stage_parent) if stage_parent is not None else None
+    with tempfile.TemporaryDirectory(prefix="partial-overlay-check-", dir=temp_dir_arg) as stage:
         stage_root = Path(stage).resolve()
-        extract_overlay_from_zip(zip_bytes, stage_root)
+        _extract_partial_overlay_bounded(zip_bytes, stage_root)
 
         runs_meta = _load_strict_json_file(stage_root / "runs.json")
         if not isinstance(runs_meta, list) or not runs_meta:
             raise ValueError("Overlay runs.json must be a non-empty list")
-        matches = [
-            entry
-            for entry in runs_meta
-            if isinstance(entry, dict) and str(entry.get("dir") or "") == expected_dir
-        ]
+        if not all(isinstance(item, dict) for item in runs_meta):
+            raise ValueError("Overlay runs.json entries must be objects")
+        matches = [entry for entry in runs_meta if str(entry.get("dir") or "") == expected_dir]
         if len(matches) != 1:
             raise ValueError(f"Overlay runs.json must contain exactly one entry for {expected_dir}")
         entry = matches[0]
@@ -625,7 +749,8 @@ def validate_partial_overlay_zip(zip_bytes: bytes, *, run: dict[str, Any]) -> No
             raise ValueError(f"Overlay {expected_dir}/lanes.json does not match runs.json lanes")
 
         seen_lanes: set[tuple[str, str]] = set()
-        indexed_run_ids: set[str] | None = None
+        seen_run_ids: set[str] = set()
+        indexed_manifests: dict[str, str] | None = None
         for lane in entry_lanes:
             if not isinstance(lane, dict):
                 raise ValueError("Overlay lane record must be an object")
@@ -646,6 +771,12 @@ def validate_partial_overlay_zip(zip_bytes: bytes, *, run: dict[str, Any]) -> No
                 raise ValueError(f"Overlay lane {robot}/{scenario} has invalid status {status!r}")
             lane_run_id = lane["run_id"]
             verdict = lane["verdict"]
+            if lane_run_id:
+                if lane_run_id in seen_run_ids:
+                    raise ValueError(
+                        f"Duplicate overlay run_id {lane_run_id!r} across lanes"
+                    )
+                seen_run_ids.add(lane_run_id)
             if status == "missing":
                 if lane_run_id or verdict:
                     raise ValueError(
@@ -654,25 +785,40 @@ def validate_partial_overlay_zip(zip_bytes: bytes, *, run: dict[str, Any]) -> No
             elif status == "recorded":
                 if not _is_safe_run_id(lane_run_id):
                     raise ValueError(f"Recorded overlay lane {robot}/{scenario} has invalid run_id")
-                if indexed_run_ids is None:
+                if indexed_manifests is None:
                     report_index = _load_strict_json_file(dispatch_dir / "index.json")
                     raw_runs = report_index.get("runs") if isinstance(report_index, dict) else None
                     if not isinstance(raw_runs, list):
                         raise ValueError(f"Overlay {expected_dir}/index.json must list runs")
-                    indexed_run_ids = {
-                        str(item.get("id"))
-                        for item in raw_runs
-                        if isinstance(item, dict) and isinstance(item.get("id"), str)
-                    }
-                if lane_run_id not in indexed_run_ids:
+                    indexed_manifests = {}
+                    for item in raw_runs:
+                        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+                            raise ValueError(f"Overlay {expected_dir}/index.json has invalid run entry")
+                        item_id = item["id"]
+                        if item_id in indexed_manifests:
+                            raise ValueError(
+                                f"Overlay {expected_dir}/index.json has duplicate run id {item_id!r}"
+                            )
+                        manifest = item.get("manifest")
+                        if not isinstance(manifest, str):
+                            raise ValueError(
+                                f"Overlay {expected_dir}/index.json entry {item_id!r} missing manifest"
+                            )
+                        indexed_manifests[item_id] = manifest
+                expected_manifest = f"runs/{lane_run_id}/run.json"
+                if indexed_manifests.get(lane_run_id) != expected_manifest:
                     raise ValueError(
-                        f"Recorded overlay lane {robot}/{scenario} run {lane_run_id} missing from index.json"
+                        f"Recorded overlay lane {robot}/{scenario} run {lane_run_id} missing or mismatched manifest in index.json"
                     )
-                run_doc_path = dispatch_dir / "runs" / lane_run_id / "run.json"
-                run_doc = _load_strict_json_file(run_doc_path)
-                if not isinstance(run_doc, dict) or run_doc.get("id") != lane_run_id:
+                run_doc = _check_run_manifest(dispatch_dir, lane_run_id)
+                doc_verdict = run_doc.get("verdict")
+                if isinstance(doc_verdict, str) and doc_verdict and verdict != doc_verdict:
                     raise ValueError(
-                        f"Recorded overlay lane {robot}/{scenario} has invalid run.json for {lane_run_id}"
+                        f"Recorded overlay lane {robot}/{scenario} verdict {verdict!r} does not match run.json {doc_verdict!r}"
+                    )
+                if not verdict:
+                    raise ValueError(
+                        f"Recorded overlay lane {robot}/{scenario} is missing verdict"
                     )
             elif status == "error":
                 if not lane_run_id:
@@ -683,12 +829,7 @@ def validate_partial_overlay_zip(zip_bytes: bytes, *, run: dict[str, Any]) -> No
                 else:
                     if not _is_safe_run_id(lane_run_id):
                         raise ValueError(f"Error overlay lane {robot}/{scenario} has invalid run_id")
-                    run_doc_path = dispatch_dir / "runs" / lane_run_id / "run.json"
-                    run_doc = _load_strict_json_file(run_doc_path)
-                    if not isinstance(run_doc, dict) or run_doc.get("id") != lane_run_id:
-                        raise ValueError(
-                            f"Error overlay lane {robot}/{scenario} has invalid run.json for {lane_run_id}"
-                        )
+                    _check_run_manifest(dispatch_dir, lane_run_id)
 
 
 def _is_https_url(url: str) -> bool:
@@ -704,15 +845,28 @@ def _find_overlay_artifact_in_runs(
     *,
     get_bytes: GetBytes | None = None,
     validate_partial: bool = False,
+    stage_parent: Path | None = None,
 ) -> tuple[dict[str, Any], str, bytes | None] | None:
     encoded_artifact = urllib.parse.quote(artifact_name, safe="")
     seen_run_ids: set[int] = set()
-    for run in sorted(
-        candidates,
-        key=lambda r: (int(r["id"]), int(r.get("run_attempt") or 1)),
-        reverse=True,
-    ):
-        run_id = int(run["id"])
+
+    def _run_sort_key(run: dict[str, Any]) -> tuple[int, int]:
+        return (
+            _parse_positive_int(run.get("id"), field_name="run.id"),
+            _parse_positive_int(run.get("run_attempt"), field_name="run.run_attempt", default=1),
+        )
+
+    valid_candidates: list[dict[str, Any]] = []
+    for run in candidates:
+        try:
+            _run_sort_key(run)
+        except ValueError as exc:
+            print(f"Warning: skipping overlay run with invalid identity: {exc}", file=sys.stderr)
+            continue
+        valid_candidates.append(run)
+
+    for run in sorted(valid_candidates, key=_run_sort_key, reverse=True):
+        run_id = _parse_positive_int(run.get("id"), field_name="run.id")
         if run_id in seen_run_ids:
             continue
         seen_run_ids.add(run_id)
@@ -735,10 +889,13 @@ def _find_overlay_artifact_in_runs(
                             raise ValueError("get_bytes is required to validate partial overlay artifacts")
                         try:
                             zip_bytes = get_bytes(cleaned_url)
-                            validate_partial_overlay_zip(zip_bytes, run=run)
+                            validate_partial_overlay_zip(
+                                zip_bytes, run=run, stage_parent=stage_parent
+                            )
                         except (
                             urllib.error.URLError,
                             ValueError,
+                            RuntimeError,
                             zipfile.BadZipFile,
                             zipfile.LargeZipFile,
                             tarfile.TarError,
@@ -787,6 +944,7 @@ def _find_overlay_artifact_with_bytes(
     *,
     get_bytes: GetBytes | None = None,
     allow_partial: bool = False,
+    stage_parent: Path | None = None,
 ) -> tuple[dict[str, Any], str, bytes | None] | None:
     encoded_workflow = urllib.parse.quote(workflow, safe="")
     status = "completed" if allow_partial else "success"
@@ -809,6 +967,7 @@ def _find_overlay_artifact_with_bytes(
         candidates,
         get_bytes=get_bytes,
         validate_partial=allow_partial,
+        stage_parent=stage_parent,
     )
 
 
@@ -844,6 +1003,7 @@ def _find_default_branch_overlay_run_and_url(
     *,
     get_bytes: GetBytes | None = None,
     allow_partial: bool = False,
+    stage_parent: Path | None = None,
 ) -> tuple[dict[str, Any], str, bytes | None] | None:
     """Scan default-branch workflow_dispatch runs newest-page-first and stop at the first valid artifact.
 
@@ -874,6 +1034,7 @@ def _find_default_branch_overlay_run_and_url(
             candidates,
             get_bytes=get_bytes,
             validate_partial=allow_partial,
+            stage_parent=stage_parent,
         )
         if found is not None:
             return found
@@ -1164,6 +1325,7 @@ def assemble_site(
                     head_sha,
                     get_bytes=get_bytes,
                     allow_partial=overlay_allow_partial,
+                    stage_parent=overlay_stage_parent,
                 )
                 if found_pr_overlay is None:
                     qualifier = "completed" if overlay_allow_partial else "successful"
@@ -1238,6 +1400,7 @@ def assemble_site(
                     validated_default_branch,
                     get_bytes=get_bytes,
                     allow_partial=overlay_allow_partial,
+                    stage_parent=overlay_stage_parent,
                 )
                 if found is None:
                     qualifier = "completed" if overlay_allow_partial else "successful"

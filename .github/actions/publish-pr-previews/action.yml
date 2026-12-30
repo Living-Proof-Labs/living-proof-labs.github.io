@@ -68,6 +68,8 @@ inputs:
       only after verifying exact workflow path, ref/SHA, run ID/attempt, and
       lane accounting (runs.json, <run-id>-<attempt>/lanes.json, recorded run
       manifests in index.json, and no manufactured verdict on missing lanes).
+      Applies the same artifact validation to 'success' runs too, so only
+      enable for workflows that emit runs.json and lanes.json.
     required: false
     default: 'false'
   release-workflow:
@@ -155,6 +157,7 @@ runs:
         OVERLAY_WORKFLOW: ${{ inputs.overlay-workflow }}
         OVERLAY_DEFAULT_BRANCH: ${{ inputs.overlay-default-branch }}
         OVERLAY_MISSING_MESSAGE: ${{ inputs.overlay-missing-message }}
+        OVERLAY_ALLOW_PARTIAL: ${{ inputs.overlay-allow-partial }}
         TARGET_REPO: ${{ github.repository }}
         DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         RELEASE_WORKFLOW: ${{ inputs.release-workflow }}
@@ -190,6 +193,26 @@ runs:
             ;;
           *)
             echo "Invalid overlay-default-branch value: '${OVERLAY_DEFAULT_BRANCH}' (expected 'true' or 'false')" >&2
+            exit 1
+            ;;
+        esac
+        overlay_allow_partial="${OVERLAY_ALLOW_PARTIAL:-}"
+        overlay_allow_partial="${overlay_allow_partial#"${overlay_allow_partial%%[![:space:]]*}"}"
+        overlay_allow_partial="${overlay_allow_partial%"${overlay_allow_partial##*[![:space:]]}"}"
+        if [[ -z "$overlay_allow_partial" ]]; then
+          overlay_allow_partial="false"
+        fi
+        case "$overlay_allow_partial" in
+          true)
+            if [[ -z "${overlay_workflow//[[:space:]]/}" ]]; then
+              echo "overlay-allow-partial requires overlay-workflow to be set" >&2
+              exit 1
+            fi
+            ;;
+          false)
+            ;;
+          *)
+            echo "Invalid overlay-allow-partial value: '${OVERLAY_ALLOW_PARTIAL}' (expected 'true' or 'false')" >&2
             exit 1
             ;;
         esac

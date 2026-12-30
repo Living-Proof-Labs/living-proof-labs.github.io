@@ -3481,7 +3481,9 @@ def _make_partial_overlay_zip(
         )
         zf.writestr(
             f"{dirname}/index.json",
-            json.dumps({"runs": [{"id": rid} for rid in run_ids]}),
+            json.dumps(
+                {"runs": [{"id": rid, "manifest": f"runs/{rid}/run.json"} for rid in run_ids]}
+            ),
         )
         for rid in run_ids:
             zf.writestr(
@@ -3599,6 +3601,28 @@ class PartialOverlayTests(unittest.TestCase):
             self.assertTrue((out_dir / "scenarios" / "900-1" / "runs" / "run-00" / "run.json").is_file())
             self.assertTrue((out_dir / "scenarios" / "900-1" / "runs" / "run-00" / "video" / "demo.webm").is_file())
 
+    def test_zero_recorded_partial_overlay_is_accepted(self) -> None:
+        lanes = [_make_lane(0, status="missing"), _make_lane(1, status="error", verdict="ERROR")]
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, mode="w") as zf:
+            zf.writestr(
+                "runs.json",
+                json.dumps(
+                    [
+                        {
+                            "dir": "900-1",
+                            "run_id": "900",
+                            "run_attempt": "1",
+                            "commit": self.SHA,
+                            "lanes": lanes,
+                        }
+                    ]
+                ),
+            )
+            zf.writestr("900-1/index.html", "<!doctype html><p>NOT RECORDED</p>")
+            zf.writestr("900-1/lanes.json", json.dumps(lanes))
+        publish_pr_previews.validate_partial_overlay_zip(buf.getvalue(), run=self._run())
+
     def test_partial_mode_rejects_non_completed_cancelled_timed_out_and_wrong_path(self) -> None:
         self.assertFalse(
             publish_pr_previews.is_trusted_default_branch_overlay_run(
@@ -3612,6 +3636,8 @@ class PartialOverlayTests(unittest.TestCase):
             {"conclusion": "skipped"},
             {"path": ".github/workflows/other.yml"},
             {"repository": {"full_name": "evil/repo"}},
+            {"repository": None},
+            {"repository": self.REPO},
             {"head_repository": {"full_name": "evil/repo"}},
             {"head_branch": "other"},
             {"event": "push"},
@@ -3626,10 +3652,42 @@ class PartialOverlayTests(unittest.TestCase):
                 ),
                 msg=f"should reject {bad}",
             )
+        # Empty workflow fails closed in partial mode.
+        self.assertFalse(
+            publish_pr_previews.is_trusted_default_branch_overlay_run(
+                self._run(), self.REPO, "main", allow_partial=True, workflow=""
+            )
+        )
+        self.assertFalse(
+            publish_pr_previews.is_trusted_overlay_run(
+                self._run(), self.REPO, self.SHA, allow_partial=True, workflow=""
+            )
+        )
 
     def test_validate_partial_overlay_rejects_unrelated_or_tampered_artifacts(self) -> None:
         run = self._run()
         good_lanes = [_make_lane(0), _make_lane(1, status="missing")]
+
+        dup_buf = io.BytesIO()
+        with zipfile.ZipFile(dup_buf, mode="w") as zf:
+            zf.writestr("900-1/lanes.json", "[]")
+            zf.writestr("900-1/lanes.json", json.dumps(good_lanes))
+            zf.writestr(
+                "runs.json",
+                json.dumps([{"dir": "900-1", "run_id": "900", "run_attempt": "1", "commit": self.SHA, "lanes": good_lanes}]),
+            )
+            zf.writestr("900-1/index.html", "<h1>x</h1>")
+            zf.writestr("900-1/index.json", json.dumps({"runs": [{"id": "run-00", "manifest": "runs/run-00/run.json"}]}))
+            zf.writestr("900-1/runs/run-00/run.json", json.dumps({"id": "run-00", "verdict": "PASS"}))
+
+        bad_manifest_buf = io.BytesIO()
+        with zipfile.ZipFile(bad_manifest_buf, mode="w") as zf:
+            zf.writestr("runs.json", json.dumps([{"dir": "900-1", "run_id": "900", "run_attempt": "1", "commit": self.SHA, "lanes": good_lanes}]))
+            zf.writestr("900-1/index.html", "<h1>x</h1>")
+            zf.writestr("900-1/lanes.json", json.dumps(good_lanes))
+            zf.writestr("900-1/index.json", json.dumps({"runs": [{"id": "run-00", "manifest": "runs/other/run.json"}]}))
+            zf.writestr("900-1/runs/run-00/run.json", json.dumps({"id": "run-00", "verdict": "PASS"}))
+
         cases = [
             ("wrong attempt", _make_partial_overlay_zip(run_attempt="2", commit=self.SHA, lanes=good_lanes)),
             ("wrong sha", _make_partial_overlay_zip(commit="b" * 40, lanes=good_lanes)),
@@ -3654,6 +3712,31 @@ class PartialOverlayTests(unittest.TestCase):
                 _make_partial_overlay_zip(commit=self.SHA, lanes=good_lanes, recorded_runs=[]),
             ),
             (
+                "recorded lane verdict mismatch",
+                _make_partial_overlay_zip(
+                    commit=self.SHA,
+                    lanes=[_make_lane(0, verdict="FAIL"), _make_lane(1, status="missing")],
+                ),
+            ),
+            (
+                "duplicate run_id across lanes",
+                _make_partial_overlay_zip(
+                    commit=self.SHA,
+                    lanes=[_make_lane(0, run_id="same"), _make_lane(1, run_id="same")],
+                    recorded_runs=["same"],
+                ),
+            ),
+            (
+                "unsafe run_id",
+                _make_partial_overlay_zip(
+                    commit=self.SHA,
+                    lanes=[_make_lane(0, run_id="run:0")],
+                    recorded_runs=["run:0"],
+                ),
+            ),
+            ("duplicate zip member", dup_buf.getvalue()),
+            ("mismatched index manifest", bad_manifest_buf.getvalue()),
+            (
                 "error lane without run has PASS verdict",
                 _make_partial_overlay_zip(
                     commit=self.SHA,
@@ -3669,6 +3752,14 @@ class PartialOverlayTests(unittest.TestCase):
             with self.subTest(label=label):
                 with self.assertRaises(ValueError):
                     publish_pr_previews.validate_partial_overlay_zip(archive, run=run)
+
+        for bad_attempt in (True, False, 0, -1, 1.9, "0", "01", ["1"]):
+            with self.subTest(bad_attempt=bad_attempt):
+                with self.assertRaises(ValueError):
+                    publish_pr_previews.validate_partial_overlay_zip(
+                        _make_partial_overlay_zip(commit=self.SHA, lanes=good_lanes),
+                        run=self._run(run_attempt=bad_attempt),
+                    )
 
     def test_invalid_newer_failed_artifact_falls_back_to_older_valid_run(self) -> None:
         bad_run = self._run(id=901)
@@ -3732,6 +3823,7 @@ class PartialOverlayTests(unittest.TestCase):
         )
         action = yaml.safe_load(action_path.read_text(encoding="utf-8"))
         self.assertEqual(action["inputs"]["overlay-allow-partial"]["default"], "false")
+        restore_step = next(step for step in action["runs"]["steps"] if step.get("id") == "restore")
         assemble_step = next(step for step in action["runs"]["steps"] if step.get("id") == "assemble")
         script = assemble_step["run"]
         with tempfile.TemporaryDirectory() as tmp:
@@ -3759,7 +3851,7 @@ class PartialOverlayTests(unittest.TestCase):
                 "OVERLAY_SUBDIR": "scenarios",
                 "OVERLAY_DEFAULT_BRANCH": "true",
                 "OVERLAY_MISSING_MESSAGE": "",
-                "OVERLAY_ALLOW_PARTIAL": "true",
+                "OVERLAY_ALLOW_PARTIAL": " true ",
                 "TARGET_REPO": self.REPO,
                 "DEFAULT_BRANCH": "main",
                 "STUB_ARGS_FILE": str(args_file),
@@ -3772,6 +3864,24 @@ class PartialOverlayTests(unittest.TestCase):
             proc_bad = subprocess.run(["bash", "-c", script], env=bad_env, capture_output=True, text=True, check=False)
             self.assertNotEqual(proc_bad.returncode, 0)
             self.assertIn("overlay-allow-partial must be 'true' or 'false'", proc_bad.stderr)
+
+            restore_bad = {
+                **base_env,
+                "OVERLAY_WORKFLOW": "",
+                "OVERLAY_DEFAULT_BRANCH": "false",
+                "OVERLAY_ALLOW_PARTIAL": "true",
+                "RELEASE_WORKFLOW": "",
+                "RELEASE_TAG": "",
+                "RELEASE_COMMIT": "",
+                "ALLOW_MISSING_RELEASE_BUNDLE": "false",
+                "RELEASE_BUNDLE_WAIT_SECONDS": "120",
+                "REBUILD_MISSING_RELEASE_BUNDLE": "false",
+            }
+            proc_restore = subprocess.run(
+                ["bash", "-c", restore_step["run"]], env=restore_bad, capture_output=True, text=True, check=False
+            )
+            self.assertNotEqual(proc_restore.returncode, 0)
+            self.assertIn("overlay-allow-partial requires overlay-workflow", proc_restore.stderr)
 
 
 if __name__ == "__main__":
