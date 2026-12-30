@@ -107,13 +107,20 @@ class PilotTest(unittest.TestCase):
             manifest = Path(tmp) / "manifest.json"
             manifest.write_bytes(registry._encode({"annotations": registry._identity(
                 REPO, TAG, COMMIT, RUN, ATTEMPT)}))
-            with mock.patch.object(pilot.subprocess, "run") as cmd:
+            expected_uri = f"https://github.com/{REPO}/actions/runs/{RUN}/attempts/{ATTEMPT}"
+            verified = [{"verificationResult": {"signature": {"certificate": {
+                "runInvocationURI": expected_uri
+            }}}}]
+            with mock.patch.object(pilot.subprocess, "run", return_value=subprocess.CompletedProcess(
+                ["gh"], 0, stdout=json.dumps(verified).encode()
+            )) as cmd:
                 receipt = pilot.verify_manifest(manifest, REPO, TAG, COMMIT, RUN, ATTEMPT)
                 args = cmd.call_args.args[0]
                 self.assertIn(f"{REPO}/.github/workflows/release.yml", args)
                 self.assertIn(COMMIT, args)
                 self.assertIn("refs/heads/main", args)
                 self.assertIn("--deny-self-hosted-runners", args)
+                self.assertEqual(args[-2:], ["--format", "json"])
                 self.assertEqual(receipt["schema"], registry.ATTEMPT_RECEIPT)
                 self.assertEqual(receipt["manifest"], registry._desc(manifest.read_bytes(), registry.MANIFEST))
                 with self.assertRaises(ValueError):
@@ -122,6 +129,39 @@ class PilotTest(unittest.TestCase):
                                    side_effect=subprocess.CalledProcessError(1, ["gh"])):
                 with self.assertRaises(subprocess.CalledProcessError):
                     pilot.verify_manifest(manifest, REPO, TAG, COMMIT, RUN, ATTEMPT)
+
+    def test_attestation_certificate_must_bind_exact_run_and_attempt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "manifest.json"
+            manifest.write_bytes(registry._encode({"annotations": registry._identity(
+                REPO, TAG, COMMIT, RUN, ATTEMPT)}))
+            expected = f"https://github.com/{REPO}/actions/runs/{RUN}/attempts/{ATTEMPT}"
+            for certificate in (
+                {},
+                {"runInvocationURI": expected.replace(f"/runs/{RUN}/", "/runs/9876/")},
+                {"runInvocationURI": expected.replace(f"/attempts/{ATTEMPT}", "/attempts/1")},
+                {"runInvocationURI": expected + "/"},
+                {"runInvocationURI": expected.replace(REPO, "Other/other")},
+                None,
+            ):
+                with self.subTest(certificate=certificate):
+                    # A producer may copy the expected invocation into a signed
+                    # predicate, but only the certificate extension is trusted.
+                    forged = [{"verificationResult": {
+                        "signature": {"certificate": certificate},
+                        "statement": {"predicate": {"runInvocationURI": expected}},
+                    }}]
+                    with mock.patch.object(pilot.subprocess, "run", return_value=subprocess.CompletedProcess(
+                        ["gh"], 0, stdout=json.dumps(forged).encode()
+                    )):
+                        with self.assertRaises(ValueError):
+                            pilot.verify_manifest(manifest, REPO, TAG, COMMIT, RUN, ATTEMPT)
+            for invalid in (b"[]", b"{}", b"null", b"not-json"):
+                with mock.patch.object(pilot.subprocess, "run", return_value=subprocess.CompletedProcess(
+                    ["gh"], 0, stdout=invalid
+                )):
+                    with self.assertRaises(ValueError):
+                        pilot.verify_manifest(manifest, REPO, TAG, COMMIT, RUN, ATTEMPT)
 
     def test_candidate_never_restored_before_signature_and_digest(self):
         with tempfile.TemporaryDirectory() as tmp:

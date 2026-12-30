@@ -94,12 +94,28 @@ def select_attempt(get_json, repo, tag, commit, *, wait=120, interval=5,
 
 def verify_manifest(manifest, repo, tag, commit, run_id, attempt, *, gh="gh"):
     """No trust in tag lookup until GitHub validates the exact downloaded bytes."""
-    subprocess.run([
+    result = subprocess.run([
         gh, "attestation", "verify", str(manifest), "--repo", repo,
         "--signer-workflow", f"{repo}/.github/workflows/release.yml",
         "--source-ref", "refs/heads/main", "--source-digest", commit,
-        "--deny-self-hosted-runners"
-    ], check=True, timeout=120)
+        "--deny-self-hosted-runners", "--format", "json"
+    ], check=True, timeout=120, stdout=subprocess.PIPE)
+    # GitHub CLI v2.108.0 emits verified results. Sigstore's certificate summary
+    # puts Fulcio's signed runInvocationURI extension directly under certificate.
+    # Do not trust workflow-controllable statement/predicate fields for this.
+    verified = registry._decode(result.stdout)
+    expected = f"https://github.com/{repo}/actions/runs/{run_id}/attempts/{attempt}"
+    if not isinstance(verified, list) or not verified:
+        raise ValueError("No cryptographically verified manual attestation")
+    for item in verified:
+        try:
+            certificate = item["verificationResult"]["signature"]["certificate"]
+            if isinstance(certificate, dict) and certificate.get("runInvocationURI") == expected:
+                break
+        except (KeyError, TypeError):
+            continue
+    else:
+        raise ValueError("Verified attestation certificate does not bind the selected workflow invocation")
     data = manifest.read_bytes()
     m = registry._decode(data)
     if not isinstance(m, dict) or m.get("annotations") != registry._identity(

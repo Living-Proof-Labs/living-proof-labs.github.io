@@ -134,9 +134,16 @@ runs:
       env:
         GH_TOKEN: ${{ github.token }}
         MANIFEST: ${{ steps.transport.outputs.manifest }}
+        ACTION_PATH: ${{ github.action_path }}
+        TAG: ${{ inputs.release-tag }}
         COMMIT: ${{ inputs.release-commit }}
       run: |
         set -euo pipefail
-        gh attestation verify "$MANIFEST" --repo "$GITHUB_REPOSITORY" \
-          --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
-          --source-ref refs/heads/main --source-digest "$COMMIT" --deny-self-hosted-runners
+        PYTHONPATH="${ACTION_PATH}/../build-manual" python3 - <<'PYTHON'
+        import os
+        from pathlib import Path
+        from manual_registry_pilot import verify_manifest
+        e = os.environ
+        verify_manifest(Path(e["MANIFEST"]), e["GITHUB_REPOSITORY"], e["TAG"], e["COMMIT"],
+                        int(e["GITHUB_RUN_ID"]), int(e["GITHUB_RUN_ATTEMPT"]))
+        PYTHON
