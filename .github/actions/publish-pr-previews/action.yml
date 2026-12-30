@@ -82,9 +82,36 @@ inputs:
   release-bundle-wait-seconds:
     description: >-
       Maximum seconds to wait for an active release-workflow run to upload the
-      release Pages bundle.
+      release Pages bundle. Callers whose build-manual runs outside the
+      repository-manual-pages lock can raise this above the default.
     required: false
     default: '120'
+  rebuild-missing-release-bundle:
+    description: >-
+      Opt-in fallback when release-workflow is set and the release Pages bundle
+      is missing or expired. 'false' (default) keeps existing behavior (fail, or
+      skip with published='false' when allow-missing-release-bundle is 'true').
+      'true' checks out the exact release tag (verified against release-commit),
+      rebuilds the manual standalone without dist/ artifacts inside the deploy
+      job, verifies build.json, and publishes. Only enable for repositories
+      whose task manual:build and manual:verify succeed from a bare release tag
+      checkout without extra artifacts or env vars.
+    required: false
+    default: 'false'
+  static-dirs:
+    description: >-
+      Whitespace-separated repository-relative static directories reserved and
+      copied when rebuilding a missing release manual.
+    required: false
+    default: 'docs/reports docs/static'
+  python-version:
+    description: Python version to provision via setup-uv when rebuilding a missing release manual.
+    required: false
+    default: '3.12'
+  task-version:
+    description: Task CLI version to provision via setup-task when rebuilding a missing release manual.
+    required: false
+    default: '3.54.0'
   artifact-name:
     description: >-
       Name of the uploaded GitHub Pages artifact. Uses an attempt-scoped name
@@ -109,18 +136,14 @@ outputs:
 runs:
   using: composite
   steps:
-    - name: Assemble the release manual and open PR previews
-      id: assemble
+    - name: Validate inputs and restore release manual bundle
+      id: restore
       shell: bash
       env:
         GITHUB_TOKEN: ${{ inputs.token }}
         ACTION_PATH: ${{ github.action_path }}
         MAIN_DIR: ${{ inputs.main-dir }}
-        OUTPUT_DIR: ${{ inputs.output-dir }}
-        PREVIEW_WORKFLOW: ${{ inputs.preview-workflow }}
         OVERLAY_WORKFLOW: ${{ inputs.overlay-workflow }}
-        OVERLAY_ARTIFACT: ${{ inputs.overlay-artifact }}
-        OVERLAY_SUBDIR: ${{ inputs.overlay-subdir }}
         OVERLAY_DEFAULT_BRANCH: ${{ inputs.overlay-default-branch }}
         OVERLAY_MISSING_MESSAGE: ${{ inputs.overlay-missing-message }}
         TARGET_REPO: ${{ github.repository }}
@@ -130,6 +153,7 @@ runs:
         RELEASE_COMMIT: ${{ inputs.release-commit }}
         ALLOW_MISSING_RELEASE_BUNDLE: ${{ inputs.allow-missing-release-bundle }}
         RELEASE_BUNDLE_WAIT_SECONDS: ${{ inputs.release-bundle-wait-seconds }}
+        REBUILD_MISSING_RELEASE_BUNDLE: ${{ inputs.rebuild-missing-release-bundle }}
       run: |
         set -euo pipefail
         overlay_workflow="${OVERLAY_WORKFLOW:-}"
@@ -164,45 +188,220 @@ runs:
           echo "overlay-missing-message requires overlay-workflow to be set" >&2
           exit 1
         fi
-        if [[ -n "$RELEASE_WORKFLOW" ]]; then
-          restore_args=(
-            --repo "$TARGET_REPO"
-            --workflow "$RELEASE_WORKFLOW"
-            --branch "$DEFAULT_BRANCH"
-            --tag "$RELEASE_TAG"
-            --commit "$RELEASE_COMMIT"
-            --target "$MAIN_DIR"
-            --wait-seconds "$RELEASE_BUNDLE_WAIT_SECONDS"
-          )
-          if [[ "$ALLOW_MISSING_RELEASE_BUNDLE" == "true" ]]; then
-            restore_args+=(--allow-missing)
+        allow_missing="${ALLOW_MISSING_RELEASE_BUNDLE:-}"
+        allow_missing="${allow_missing#"${allow_missing%%[![:space:]]*}"}"
+        allow_missing="${allow_missing%"${allow_missing##*[![:space:]]}"}"
+        if [[ -z "$allow_missing" ]]; then
+          allow_missing="false"
+        fi
+        case "$allow_missing" in
+          true|false) ;;
+          *)
+            echo "Invalid allow-missing-release-bundle value: '${ALLOW_MISSING_RELEASE_BUNDLE}' (expected 'true' or 'false')" >&2
+            exit 1
+            ;;
+        esac
+        rebuild_mode="${REBUILD_MISSING_RELEASE_BUNDLE:-}"
+        rebuild_mode="${rebuild_mode#"${rebuild_mode%%[![:space:]]*}"}"
+        rebuild_mode="${rebuild_mode%"${rebuild_mode##*[![:space:]]}"}"
+        if [[ -z "$rebuild_mode" ]]; then
+          rebuild_mode="false"
+        fi
+        case "$rebuild_mode" in
+          true|false) ;;
+          *)
+            echo "Invalid rebuild-missing-release-bundle value: '${REBUILD_MISSING_RELEASE_BUNDLE}' (expected 'true' or 'false')" >&2
+            exit 1
+            ;;
+        esac
+        if [[ -z "$RELEASE_WORKFLOW" ]]; then
+          {
+            echo "ready=true"
+            echo "should-rebuild=false"
+            echo "main-dir=${MAIN_DIR}"
+          } >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        if ! [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          echo "Invalid release-tag: '${RELEASE_TAG}' (expected vX.Y.Z)" >&2
+          exit 1
+        fi
+        if ! [[ "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "Invalid release-commit: '${RELEASE_COMMIT}' (expected 40-char lowercase hex SHA)" >&2
+          exit 1
+        fi
+        restore_args=(
+          "--repo=${TARGET_REPO}"
+          "--workflow=${RELEASE_WORKFLOW}"
+          "--branch=${DEFAULT_BRANCH}"
+          "--tag=${RELEASE_TAG}"
+          "--commit=${RELEASE_COMMIT}"
+          "--target=${MAIN_DIR}"
+          "--wait-seconds=${RELEASE_BUNDLE_WAIT_SECONDS}"
+        )
+        if [[ "$allow_missing" == "true" || "$rebuild_mode" == "true" ]]; then
+          restore_args+=(--allow-missing)
+        fi
+        tmp_out="$(mktemp)"
+        trap 'rm -f "$tmp_out"' EXIT
+        GITHUB_OUTPUT="$tmp_out" python3 "${ACTION_PATH}/publish_pr_previews.py" restore-release "${restore_args[@]}"
+        restored="$(grep -E '^restored=' "$tmp_out" | tail -n 1 | cut -d= -f2- || true)"
+        if [[ "$restored" == "true" ]]; then
+          {
+            echo "ready=true"
+            echo "should-rebuild=false"
+            echo "main-dir=${MAIN_DIR}"
+          } >> "$GITHUB_OUTPUT"
+        elif [[ "$rebuild_mode" == "true" ]]; then
+          if [[ -z "${RUNNER_TEMP:-}" ]]; then
+            echo "RUNNER_TEMP must be set to rebuild a missing release manual" >&2
+            exit 1
           fi
-          tmp_out="$(mktemp)"
-          trap 'rm -f "$tmp_out"' EXIT
-          GITHUB_OUTPUT="$tmp_out" python3 "${ACTION_PATH}/publish_pr_previews.py" restore-release "${restore_args[@]}"
-          restored="$(grep -E '^restored=' "$tmp_out" | tail -n 1 | cut -d= -f2- || true)"
-          if [[ "$restored" != "true" ]]; then
-            echo "published=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
+          rebuilt_dir="$(mktemp -d "${RUNNER_TEMP}/lpl-rebuilt-release-XXXXXX")"
+          echo "::notice::Release bundle for ${RELEASE_TAG} is missing or expired; rebuilding from ${RELEASE_TAG} (${RELEASE_COMMIT})"
+          {
+            echo "ready=false"
+            echo "should-rebuild=true"
+            echo "main-dir=${rebuilt_dir}"
+          } >> "$GITHUB_OUTPUT"
+        else
+          {
+            echo "ready=false"
+            echo "should-rebuild=false"
+            echo "main-dir=${MAIN_DIR}"
+          } >> "$GITHUB_OUTPUT"
+        fi
+    - name: Verify fallback rebuild source path is unused
+      id: src-guard
+      if: steps.restore.outputs.should-rebuild == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [[ -z "${GITHUB_WORKSPACE:-}" ]]; then
+          echo "GITHUB_WORKSPACE must be set to rebuild a missing release manual" >&2
+          exit 1
+        fi
+        src_path="${GITHUB_WORKSPACE}/.lpl-release-manual-src"
+        if [[ -e "$src_path" || -L "$src_path" ]]; then
+          echo "Refusing fallback rebuild: ${src_path} already exists" >&2
+          exit 1
+        fi
+        echo "safe=true" >> "$GITHUB_OUTPUT"
+    - name: Check out exact release tag for fallback rebuild
+      if: steps.restore.outputs.should-rebuild == 'true' && steps.src-guard.outputs.safe == 'true'
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: refs/tags/${{ inputs.release-tag }}
+        fetch-depth: 0
+        persist-credentials: false
+        path: .lpl-release-manual-src
+        token: ${{ inputs.token }}
+    - name: Set up uv and Python for fallback rebuild
+      if: steps.restore.outputs.should-rebuild == 'true' && steps.src-guard.outputs.safe == 'true'
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      with:
+        python-version: ${{ inputs.python-version }}
+        enable-cache: false
+    - name: Set up Task for fallback rebuild
+      if: steps.restore.outputs.should-rebuild == 'true' && steps.src-guard.outputs.safe == 'true'
+      uses: go-task/setup-task@a00fbb05ce67b35648be3c78cbc9fd85354c757e # v2.2.0
+      with:
+        version: ${{ inputs.task-version }}
+    - name: Rebuild release manual from exact release tag
+      if: steps.restore.outputs.should-rebuild == 'true' && steps.src-guard.outputs.safe == 'true'
+      shell: bash
+      working-directory: .lpl-release-manual-src
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        RELEASE_TAG: ${{ inputs.release-tag }}
+        RELEASE_COMMIT: ${{ inputs.release-commit }}
+        INPUT_STATIC_DIRS: ${{ inputs.static-dirs }}
+        REBUILT_DIR: ${{ steps.restore.outputs.main-dir }}
+      run: |
+        set -euo pipefail
+        head_sha="$(git rev-parse HEAD)"
+        tag_sha="$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")"
+        if [[ "$head_sha" != "$RELEASE_COMMIT" || "$tag_sha" != "$RELEASE_COMMIT" ]]; then
+          echo "Tag ${RELEASE_TAG} does not resolve to expected release commit ${RELEASE_COMMIT} (HEAD=${head_sha}, tag=${tag_sha})" >&2
+          exit 1
+        fi
+        export MANUAL_VERSION="${RELEASE_TAG#v}"
+        export SOURCE_COMMIT="${RELEASE_COMMIT}"
+        task manual:setup
+        brand_css="${ACTION_PATH}/../../../brand/docs/brand.css"
+        if [[ ! -f "${brand_css}" ]]; then
+          echo "Missing shared stylesheet: ${brand_css}" >&2
+          exit 1
+        fi
+        mkdir -p artifacts/manual
+        cp "${brand_css}" artifacts/manual/brand.css
+        static_dirs=$(python3 "${ACTION_PATH}/../build-manual/static_passthrough.py" env \
+          --workspace=. \
+          --static-dirs="${INPUT_STATIC_DIRS}")
+        export MANUAL_STATIC_DIRS="${static_dirs}"
+        task manual:build
+        python3 "${ACTION_PATH}/../build-manual/static_passthrough.py" copy \
+          --workspace=. \
+          --html-dir=artifacts/manual/html \
+          --static-dirs="${INPUT_STATIC_DIRS}"
+        task manual:verify
+        python3 "${ACTION_PATH}/publish_pr_previews.py" verify-release-dir \
+          "--tag=${RELEASE_TAG}" \
+          "--commit=${RELEASE_COMMIT}" \
+          --target=artifacts/manual/html
+        rm -rf "${REBUILT_DIR}"
+        mkdir -p "${REBUILT_DIR}"
+        cp -a artifacts/manual/html/. "${REBUILT_DIR}/"
+    - name: Assemble the release manual and open PR previews
+      id: assemble
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.token }}
+        ACTION_PATH: ${{ github.action_path }}
+        SHOULD_ASSEMBLE: ${{ (steps.restore.outputs.ready == 'true' || steps.restore.outputs.should-rebuild == 'true') && 'true' || 'false' }}
+        MAIN_DIR: ${{ steps.restore.outputs.main-dir }}
+        OUTPUT_DIR: ${{ inputs.output-dir }}
+        PREVIEW_WORKFLOW: ${{ inputs.preview-workflow }}
+        OVERLAY_WORKFLOW: ${{ inputs.overlay-workflow }}
+        OVERLAY_ARTIFACT: ${{ inputs.overlay-artifact }}
+        OVERLAY_SUBDIR: ${{ inputs.overlay-subdir }}
+        OVERLAY_DEFAULT_BRANCH: ${{ inputs.overlay-default-branch }}
+        OVERLAY_MISSING_MESSAGE: ${{ inputs.overlay-missing-message }}
+        TARGET_REPO: ${{ github.repository }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      run: |
+        set -euo pipefail
+        if [[ "$SHOULD_ASSEMBLE" != "true" ]]; then
+          echo "published=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        overlay_workflow="${OVERLAY_WORKFLOW:-}"
+        overlay_missing_message="${OVERLAY_MISSING_MESSAGE:-}"
+        overlay_missing_message="${overlay_missing_message#"${overlay_missing_message%%[![:space:]]*}"}"
+        overlay_missing_message="${overlay_missing_message%"${overlay_missing_message##*[![:space:]]}"}"
+        overlay_default_branch="${OVERLAY_DEFAULT_BRANCH:-}"
+        overlay_default_branch="${overlay_default_branch#"${overlay_default_branch%%[![:space:]]*}"}"
+        overlay_default_branch="${overlay_default_branch%"${overlay_default_branch##*[![:space:]]}"}"
+        if [[ -z "$overlay_default_branch" ]]; then
+          overlay_default_branch="false"
         fi
         assemble_args=(
-          --repo="${TARGET_REPO}"
-          --workflow="${PREVIEW_WORKFLOW}"
-          --main-dir="${MAIN_DIR}"
-          --output-dir="${OUTPUT_DIR}"
+          "--repo=${TARGET_REPO}"
+          "--workflow=${PREVIEW_WORKFLOW}"
+          "--main-dir=${MAIN_DIR}"
+          "--output-dir=${OUTPUT_DIR}"
         )
         if [[ -n "${overlay_workflow//[[:space:]]/}" ]]; then
           assemble_args+=(
-            --overlay-workflow="${overlay_workflow}"
-            --overlay-artifact="${OVERLAY_ARTIFACT:-pr-preview-reports}"
-            --overlay-subdir="${OVERLAY_SUBDIR:-reports}"
+            "--overlay-workflow=${overlay_workflow}"
+            "--overlay-artifact=${OVERLAY_ARTIFACT:-pr-preview-reports}"
+            "--overlay-subdir=${OVERLAY_SUBDIR:-reports}"
           )
         fi
         if [[ "$overlay_default_branch" == "true" ]]; then
           assemble_args+=(
             --overlay-default-branch
-            --default-branch="${DEFAULT_BRANCH}"
+            "--default-branch=${DEFAULT_BRANCH}"
           )
         fi
         if [[ -n "$overlay_missing_message" ]]; then
@@ -212,6 +411,22 @@ runs:
         fi
         python3 "${ACTION_PATH}/publish_pr_previews.py" assemble "${assemble_args[@]}"
         echo "published=true" >> "$GITHUB_OUTPUT"
+    - name: Clean up fallback rebuild workspace and temporary manual
+      if: always() && steps.restore.outputs.should-rebuild == 'true'
+      shell: bash
+      env:
+        SRC_GUARD_SAFE: ${{ steps.src-guard.outputs.safe }}
+        REBUILT_DIR: ${{ steps.restore.outputs.main-dir }}
+      run: |
+        set -euo pipefail
+        if [[ "${SRC_GUARD_SAFE:-}" == "true" && -n "${GITHUB_WORKSPACE:-}" ]]; then
+          rm -rf "${GITHUB_WORKSPACE}/.lpl-release-manual-src"
+        fi
+        runner_tmp="${RUNNER_TEMP:-}"
+        runner_tmp="${runner_tmp%/}"
+        if [[ -n "${REBUILT_DIR:-}" && -n "${runner_tmp}" && "${REBUILT_DIR}" == "${runner_tmp}/lpl-rebuilt-release-"* ]]; then
+          rm -rf "${REBUILT_DIR}"
+        fi
     - name: Upload combined Pages artifact
       id: upload
       if: steps.assemble.outputs.published == 'true'

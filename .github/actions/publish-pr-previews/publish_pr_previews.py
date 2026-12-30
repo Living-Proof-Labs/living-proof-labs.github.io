@@ -11,9 +11,10 @@ files or `pr/`. Nothing here builds main, and a PR preview can never write
 outside its own `pr/<number>/` directory.
 
 Subcommands:
-  assemble         copy --main-dir and add previews into --output-dir
-  resolve-release  print the latest published release (tag, version, commit)
-  restore-release  restore the exact release Pages bundle for a tag and commit
+  assemble           copy --main-dir and add previews into --output-dir
+  resolve-release    print the latest published release (tag, version, commit)
+  restore-release    restore the exact release Pages bundle for a tag and commit
+  verify-release-dir verify a release manual directory matches its tag and commit
 """
 
 from __future__ import annotations
@@ -756,9 +757,11 @@ def write_missing_overlay_page(
 
 def check_main_dir(main_dir: Path) -> None:
     """Refuse to assemble a site whose main content is missing or collides with previews."""
-    if not (main_dir / "index.html").is_file():
+    index_path = main_dir / "index.html"
+    if index_path.is_symlink() or not index_path.is_file():
         raise ValueError(f"Main manual {main_dir} has no index.html; refusing to publish")
-    if (main_dir / "pr").exists():
+    pr_path = main_dir / "pr"
+    if pr_path.is_symlink() or pr_path.exists():
         raise ValueError(f"Main manual {main_dir} already has a pr/ entry; it is reserved for previews")
 
 
@@ -1009,6 +1012,42 @@ def _is_run_completed(run: dict[str, Any]) -> bool:
     return run.get("status") == "completed" or run.get("conclusion") is not None
 
 
+def verify_release_manual_dir(target: Path, tag: str, commit: str) -> None:
+    """Verify target contains a release manual matching the exact semver tag and commit."""
+    match = RELEASE_TAG.fullmatch(tag)
+    if not match or not SHA.fullmatch(commit):
+        raise ValueError("Invalid identity for the release manual")
+    if target.is_symlink() or not target.is_dir():
+        raise ValueError(f"Release manual directory is missing or a symlink: {target}")
+    for root, dirs, files in os.walk(target, followlinks=False):
+        root_path = Path(root)
+        for name in (*dirs, *files):
+            entry = root_path / name
+            if entry.is_symlink():
+                raise ValueError(f"Release manual directory contains a symlink: {entry}")
+    check_main_dir(target)
+    build_path = target / "build.json"
+    if build_path.is_symlink():
+        raise ValueError(f"Release bundle metadata must not be a symlink: {build_path}")
+    try:
+        build_stat = build_path.lstat()
+    except OSError as exc:
+        raise ValueError(f"Release bundle metadata is missing or unreadable: {build_path}") from exc
+    if not stat.S_ISREG(build_stat.st_mode):
+        raise ValueError(f"Release bundle metadata must be a regular file: {build_path}")
+    try:
+        build = json.loads(build_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Release bundle metadata is invalid JSON: {build_path}") from exc
+    if (
+        not isinstance(build, dict)
+        or build.get("edition") != "release"
+        or build.get("version") != match.group(1)
+        or build.get("source_commit") != commit
+    ):
+        raise ValueError("Release bundle identity does not match its tag and commit")
+
+
 def restore_release(
     *,
     repo: str,
@@ -1098,15 +1137,7 @@ def restore_release(
                 try:
                     with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
                         safe_extract_tar_bytes(zf.read("artifact.tar"), target)
-                    check_main_dir(target)
-                    build = json.loads((target / "build.json").read_text(encoding="utf-8"))
-                    if (
-                        not isinstance(build, dict)
-                        or build.get("edition") != "release"
-                        or build.get("version") != match.group(1)
-                        or build.get("source_commit") != commit
-                    ):
-                        raise ValueError("Release bundle identity does not match its tag and commit")
+                    verify_release_manual_dir(target, tag, commit)
                 except Exception:
                     shutil.rmtree(target, ignore_errors=True)
                     raise
@@ -1205,7 +1236,20 @@ def main(argv: list[str] | None = None) -> int:
         help="Exit 0 with restored=false when the release bundle is missing or expired",
     )
 
+    verify_dir = sub.add_parser(
+        "verify-release-dir",
+        help="Verify a built release manual directory matches the exact tag and commit",
+    )
+    verify_dir.add_argument("--tag", required=True)
+    verify_dir.add_argument("--commit", required=True)
+    verify_dir.add_argument("--target", required=True, type=Path)
+
     args = parser.parse_args(argv)
+    if args.command == "verify-release-dir":
+        verify_release_manual_dir(args.target, args.tag, args.commit)
+        print(f"Verified release manual directory at {args.target} for {args.tag}")
+        return 0
+
     token = os.environ.get("GITHUB_TOKEN", "")
     if not token:
         print("GITHUB_TOKEN environment variable is required", file=sys.stderr)
