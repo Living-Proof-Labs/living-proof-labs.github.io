@@ -28,6 +28,7 @@ def _load_passthrough():
 
 NODE24_MIN_MAJOR = {
     'actions/checkout': 6,
+    'actions/attest': 4,  # v4.1.1 action.yml declares runs.using: node24
     'actions/upload-artifact': 6,
     'actions/download-artifact': 7,
     'actions/upload-pages-artifact': 5,

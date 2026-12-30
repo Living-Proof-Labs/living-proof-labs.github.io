@@ -23,6 +23,7 @@ MEDIA = "application/vnd.livingproof.pages.release.tar.v1"
 MANIFEST = "application/vnd.oci.image.manifest.v1+json"
 CONFIG = "application/vnd.oci.empty.v1+json"
 RECEIPT = "livingproof-release-manual-receipt/v1"
+ATTEMPT_RECEIPT = "livingproof-release-manual-receipt/v2"
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+")
@@ -53,14 +54,23 @@ def _decode(blob):
     return json.loads(blob, object_pairs_hook=unique)
 
 
-def _identity(repo, tag, commit):
+def _identity(repo, tag, commit, run_id=None, attempt=None):
     if not (REPO.fullmatch(repo) and TAG.fullmatch(tag) and COMMIT.fullmatch(commit)):
         raise ValueError("Expected owner/repository, vX.Y.Z and full commit SHA")
-    return {
+    identity = {
         "org.opencontainers.image.source": f"https://github.com/{repo}",
         "org.opencontainers.image.version": tag,
         "org.opencontainers.image.revision": commit,
     }
+
+    if run_id is not None or attempt is not None:
+        if type(run_id) is not int or type(attempt) is not int or run_id <= 0 or attempt <= 0:
+            raise ValueError("Invalid release run ID or attempt")
+        identity.update({
+            "org.livingproof.release.run-id": str(run_id),
+            "org.livingproof.release.run-attempt": str(attempt),
+        })
+    return identity
 
 
 def _desc(blob, media):
@@ -115,9 +125,9 @@ def _verify_tar(archive, destination, tag, commit):
     publisher.verify_release_manual_dir(destination, tag, commit)
 
 
-def seal(archive, layout, repo, tag, commit):
+def seal(archive, layout, repo, tag, commit, *, run_id=None, attempt=None):
     """Keep the byte-exact accepted Pages tar; do not re-archive a rebuilt manual."""
-    identity = _identity(repo, tag, commit)
+    identity = _identity(repo, tag, commit, run_id, attempt)
     if layout.exists() or layout.is_symlink():
         raise ValueError("OCI layout destination already exists")
     archive_bytes = archive.read_bytes()
@@ -139,17 +149,23 @@ def seal(archive, layout, repo, tag, commit):
             }],
         }))
         staged.rename(layout)
-    return {"schema": RECEIPT, "repository": repo, "tag": tag,
-            "commit": commit, "manifest": manifest}
+    return receipt_for_descriptor(manifest, repo, tag, commit, run_id=run_id, attempt=attempt)
 
 
-def _receipt_descriptor(receipt, repo, tag, commit):
-    _identity(repo, tag, commit)
-    if not isinstance(receipt, dict) or set(receipt) != {
-        "schema", "repository", "tag", "commit", "manifest"
-    } or (receipt["schema"], receipt["repository"], receipt["tag"], receipt["commit"]) != (
-        RECEIPT, repo, tag, commit
-    ):
+def receipt_for_descriptor(descriptor, repo, tag, commit, *, run_id=None, attempt=None):
+    _identity(repo, tag, commit, run_id, attempt)
+    receipt = {"schema": RECEIPT, "repository": repo, "tag": tag,
+               "commit": commit, "manifest": descriptor}
+    if run_id is not None:
+        receipt.update({"schema": ATTEMPT_RECEIPT, "run_id": run_id, "attempt": attempt})
+    return receipt
+
+
+def _receipt_descriptor(receipt, repo, tag, commit, *, run_id=None, attempt=None):
+    expected = receipt_for_descriptor(None, repo, tag, commit, run_id=run_id, attempt=attempt)
+    if not isinstance(receipt, dict) or set(receipt) != set(expected) or {
+        key: value for key, value in receipt.items() if key != "manifest"
+    } != {key: value for key, value in expected.items() if key != "manifest"}:
         raise ValueError("Receipt identity mismatch")
     descriptor = receipt["manifest"]
     if not isinstance(descriptor, dict) or set(descriptor) != {"mediaType", "digest", "size"}:
@@ -165,16 +181,16 @@ def _receipt_descriptor(receipt, repo, tag, commit):
     return descriptor
 
 
-def restore(layout, receipt, target, repo, tag, commit):
+def restore(layout, receipt, target, repo, tag, commit, *, run_id=None, attempt=None):
     """Ignore mutable index tags; check exact trusted receipt and every blob."""
-    descriptor = _receipt_descriptor(receipt, repo, tag, commit)
+    descriptor = _receipt_descriptor(receipt, repo, tag, commit, run_id=run_id, attempt=attempt)
     if target.exists() or target.is_symlink():
         raise ValueError("Release destination already exists")
     manifest = _decode(_read_blob(layout, descriptor, MANIFEST))
     if not isinstance(manifest, dict) or set(manifest) != {
         "schemaVersion", "mediaType", "artifactType", "config", "layers", "annotations"
     } or (manifest["schemaVersion"], manifest["mediaType"], manifest["artifactType"],
-          manifest["annotations"]) != (2, MANIFEST, MEDIA, _identity(repo, tag, commit)):
+          manifest["annotations"]) != (2, MANIFEST, MEDIA, _identity(repo, tag, commit, run_id, attempt)):
         raise ValueError("Unexpected OCI manifest or identity")
     if _read_blob(layout, manifest["config"], CONFIG) != b"{}":
         raise ValueError("Unexpected executable OCI config")
@@ -188,23 +204,25 @@ def restore(layout, receipt, target, repo, tag, commit):
         stage.rename(target)
 
 
-def restore_registry(receipt, target, repo, tag, commit, *, oras="oras", timeout=120):
+def restore_registry(receipt, target, repo, tag, commit, *, oras="oras", timeout=120, run_id=None, attempt=None, registry_config=None):
     """Copy from the repository-scoped GHCR path by digest, never by tag.
 
     All ORAS failures (including timeout, 404 for an attested digest, auth and
     server errors) propagate as hard errors. No retry with a mutable tag.
     """
-    descriptor = _receipt_descriptor(receipt, repo, tag, commit)
+    descriptor = _receipt_descriptor(receipt, repo, tag, commit, run_id=run_id, attempt=attempt)
     if target.exists() or target.is_symlink():
         raise ValueError("Release destination already exists")
     registry = f"ghcr.io/{repo.lower()}-manual"
     with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
         layout = Path(tmp) / "layout"
         subprocess.run([
-            oras, "cp", "--to-oci-layout", f"{registry}@{descriptor['digest']}",
+            oras, "cp", "--to-oci-layout",
+            *(["--from-registry-config", str(registry_config)] if registry_config else []),
+            f"{registry}@{descriptor['digest']}",
             f"{layout}:{tag}"
         ], check=True, timeout=timeout)
-        restore(layout, receipt, target, repo, tag, commit)
+        restore(layout, receipt, target, repo, tag, commit, run_id=run_id, attempt=attempt)
 
 
 def main():

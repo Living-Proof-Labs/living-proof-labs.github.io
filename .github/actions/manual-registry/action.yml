@@ -1,0 +1,149 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Store or restore an attested release manual
+description: Opt-in exact release manual OCI transport; no legacy fallback for post-cutover releases.
+inputs:
+  mode:
+    description: publish or restore
+    required: true
+  release-tag:
+    description: Exact published release tag
+    required: true
+  release-commit:
+    description: Exact immutable release tag commit
+    required: true
+  archive:
+    description: Accepted Pages tar (publish mode)
+    required: false
+    default: ''
+  tar-sha256:
+    description: SHA-256 output of the accepted Pages tar (publish mode)
+    required: false
+    default: ''
+  main-dir:
+    description: Empty target directory path (restore mode)
+    required: false
+    default: artifacts/manual/html
+  wait-seconds:
+    description: Maximum polling seconds for exact protected release store-manual job
+    required: false
+    default: '120'
+  legacy-through:
+    description: Explicit last unconverted release; only these older versions use existing staging restore
+    required: false
+    default: ''
+outputs:
+  restored:
+    description: false for explicit pre-cutover release, true for verified registry restore
+    value: ${{ steps.transport.outputs.restored || 'false' }}
+runs:
+  using: composite
+  steps:
+    - name: Select release transport
+      id: selection
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        MODE: ${{ inputs.mode }}
+        TAG: ${{ inputs.release-tag }}
+        COMMIT: ${{ inputs.release-commit }}
+        THROUGH: ${{ inputs.legacy-through }}
+      run: |
+        set -euo pipefail
+        PYTHONPATH="${ACTION_PATH}/../build-manual" python3 - <<'PYTHON'
+        import os
+        from manual_registry import _identity
+        from manual_registry_pilot import legacy
+        env = os.environ
+        _identity(env["GITHUB_REPOSITORY"], env["TAG"], env["COMMIT"])
+        mode = env["MODE"]
+        if mode == "publish":
+            if (env["GITHUB_EVENT_NAME"], env["GITHUB_REF"], env["GITHUB_REF_PROTECTED"],
+                env["GITHUB_SHA"]) != ("push", "refs/heads/main", "true", env["COMMIT"]):
+                raise SystemExit("Registry publish is only permitted from exact protected main push")
+            enabled = True
+        elif mode == "restore":
+            enabled = not legacy(env["TAG"], env["THROUGH"])
+        else:
+            raise SystemExit("Expected publish or restore")
+        with open(env["GITHUB_OUTPUT"], "a") as out:
+            out.write(f"enabled={str(enabled).lower()}\n")
+        PYTHON
+    - name: Install checksum-pinned ORAS and GitHub CLI
+      if: steps.selection.outputs.enabled == 'true'
+      id: tools
+      shell: bash
+      run: |
+        set -euo pipefail
+        test "$(uname -m)" = x86_64
+        root="$(mktemp -d "${RUNNER_TEMP}/manual-registry-XXXXXX")"
+        curl --fail --silent --show-error --location --max-time 90 \
+          https://github.com/oras-project/oras/releases/download/v1.3.0/oras_1.3.0_linux_amd64.tar.gz -o "$root/oras.tgz"
+        printf '%s  %s\n' 6cdc692f929100feb08aa8de584d02f7bcc30ec7d88bc2adc2054d782db57c64 "$root/oras.tgz" | sha256sum --strict -c -
+        tar -xzf "$root/oras.tgz" -C "$root" oras
+        curl --fail --silent --show-error --location --max-time 90 \
+          https://github.com/cli/cli/releases/download/v2.108.0/gh_2.108.0_linux_amd64.tar.gz -o "$root/gh.tgz"
+        printf '%s  %s\n' 09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e "$root/gh.tgz" | sha256sum --strict -c -
+        tar -xzf "$root/gh.tgz" -C "$root" --strip-components=2 gh_2.108.0_linux_amd64/bin/gh
+        echo "$root" >> "$GITHUB_PATH"
+        echo "root=$root" >> "$GITHUB_OUTPUT"
+    - name: Transfer release manual
+      id: transport
+      if: steps.selection.outputs.enabled == 'true'
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        MODE: ${{ inputs.mode }}
+        TAG: ${{ inputs.release-tag }}
+        COMMIT: ${{ inputs.release-commit }}
+        ARCHIVE: ${{ inputs.archive }}
+        TAR_SHA256: ${{ inputs.tar-sha256 }}
+        TARGET: ${{ inputs.main-dir }}
+        WAIT_SECONDS: ${{ inputs.wait-seconds }}
+        THROUGH: ${{ inputs.legacy-through }}
+        GH_TOKEN: ${{ github.token }}
+        ROOT: ${{ steps.tools.outputs.root }}
+      run: |
+        set -euo pipefail
+        config="$ROOT/registry-config.json"
+        trap 'rm -f "$config"' EXIT
+        printf '%s' "$GH_TOKEN" | oras login --registry-config "$config" --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+        args=(--repo "$GITHUB_REPOSITORY" --tag "$TAG" --commit "$COMMIT" --registry-config "$config")
+        if [[ "$MODE" == publish ]]; then
+          args+=(--archive "$ARCHIVE" --tar-sha256 "$TAR_SHA256" --root "$ROOT")
+        else
+          mkdir -p "$(dirname "$TARGET")"
+          args+=(--target "$TARGET" --legacy-through "$THROUGH" --wait "$WAIT_SECONDS")
+        fi
+        python3 "${ACTION_PATH}/../build-manual/manual_registry_pilot.py" "$MODE" "${args[@]}" | tee "$ROOT/transport.out"
+        if [[ "$MODE" == publish ]]; then
+          test -f "$ROOT/registry-manifest.json"
+          echo "manifest=$ROOT/registry-manifest.json" >> "$GITHUB_OUTPUT"
+        else
+          grep -Fx 'restored=true' "$ROOT/transport.out"
+          echo "restored=true" >> "$GITHUB_OUTPUT"
+        fi
+    - name: Attest exact OCI manifest bytes
+      if: steps.selection.outputs.enabled == 'true' && inputs.mode == 'publish'
+      uses: actions/attest@a1948c3f048ba23858d222213b7c278aabede763 # v4.1.1
+      with:
+        subject-path: ${{ steps.transport.outputs.manifest }}
+        push-to-registry: false
+    - name: Verify manifest attestation is readable
+      if: steps.selection.outputs.enabled == 'true' && inputs.mode == 'publish'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        MANIFEST: ${{ steps.transport.outputs.manifest }}
+        ACTION_PATH: ${{ github.action_path }}
+        TAG: ${{ inputs.release-tag }}
+        COMMIT: ${{ inputs.release-commit }}
+      run: |
+        set -euo pipefail
+        PYTHONPATH="${ACTION_PATH}/../build-manual" python3 - <<'PYTHON'
+        import os
+        from pathlib import Path
+        from manual_registry_pilot import verify_manifest
+        e = os.environ
+        verify_manifest(Path(e["MANIFEST"]), e["GITHUB_REPOSITORY"], e["TAG"], e["COMMIT"],
+                        int(e["GITHUB_RUN_ID"]), int(e["GITHUB_RUN_ATTEMPT"]))
+        PYTHON
