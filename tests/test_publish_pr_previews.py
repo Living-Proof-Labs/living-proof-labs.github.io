@@ -9,6 +9,7 @@ import json
 import math
 import os
 import re
+import shutil
 import stat
 import subprocess
 import tarfile
@@ -2232,8 +2233,8 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
         self.assertEqual(action["inputs"]["overlay-default-branch"]["default"], "false")
         self.assertEqual(action["inputs"]["overlay-missing-message"]["default"], "")
         self.assertEqual(action["inputs"]["allow-missing-release-bundle"]["default"], "false")
-        self.assertEqual(action["inputs"]["release-bundle-wait-seconds"]["default"], "300")
-        self.assertEqual(action["inputs"]["rebuild-missing-release-bundle"]["default"], "auto")
+        self.assertEqual(action["inputs"]["release-bundle-wait-seconds"]["default"], "120")
+        self.assertEqual(action["inputs"]["rebuild-missing-release-bundle"]["default"], "false")
         self.assertEqual(action["inputs"]["static-dirs"]["default"], "docs/reports docs/static")
         self.assertEqual(action["inputs"]["python-version"]["default"], "3.12")
         self.assertEqual(action["inputs"]["task-version"]["default"], "3.54.0")
@@ -2250,13 +2251,44 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
         self.assertEqual(wf_inputs["overlay-subdir"]["default"], "reports")
         self.assertEqual(wf_inputs["overlay-default-branch"]["default"], "false")
         self.assertEqual(wf_inputs["overlay-missing-message"]["default"], "")
-        self.assertEqual(wf_inputs["release-bundle-wait-seconds"]["default"], "300")
+        self.assertEqual(wf_inputs["release-bundle-wait-seconds"]["default"], "120")
 
         steps = action["runs"]["steps"]
         restore_idx = next(i for i, s in enumerate(steps) if s.get("id") == "restore")
+        guard_idx = next(i for i, s in enumerate(steps) if s.get("id") == "src-guard")
+        checkout_idx = next(
+            i for i, s in enumerate(steps) if s.get("name") == "Check out exact release tag for fallback rebuild"
+        )
+        setup_uv_idx = next(
+            i for i, s in enumerate(steps) if s.get("name") == "Set up uv and Python for fallback rebuild"
+        )
+        setup_task_idx = next(
+            i for i, s in enumerate(steps) if s.get("name") == "Set up Task for fallback rebuild"
+        )
+        rebuild_idx = next(
+            i for i, s in enumerate(steps) if s.get("name") == "Rebuild release manual from exact release tag"
+        )
         assemble_idx = next(i for i, s in enumerate(steps) if s.get("id") == "assemble")
-        self.assertLess(restore_idx, assemble_idx)
+        cleanup_idx = next(
+            i
+            for i, s in enumerate(steps)
+            if s.get("name") == "Clean up fallback rebuild workspace and temporary manual"
+        )
         upload_idx = next(i for i, s in enumerate(steps) if s.get("id") == "upload")
+        self.assertTrue(
+            restore_idx < guard_idx < checkout_idx < setup_uv_idx < setup_task_idx < rebuild_idx < assemble_idx < cleanup_idx < upload_idx
+        )
+        self.assertEqual(steps[checkout_idx]["with"]["ref"], "refs/tags/${{ inputs.release-tag }}")
+        self.assertEqual(steps[checkout_idx]["with"]["persist-credentials"], False)
+        self.assertEqual(steps[checkout_idx]["with"]["path"], ".lpl-release-manual-src")
+        self.assertEqual(steps[setup_uv_idx]["with"]["enable-cache"], False)
+        self.assertEqual(steps[setup_task_idx]["with"]["version"], "${{ inputs.task-version }}")
+        self.assertEqual(
+            steps[assemble_idx]["env"]["SHOULD_ASSEMBLE"],
+            "${{ (steps.restore.outputs.ready == 'true' || steps.restore.outputs.should-rebuild == 'true') && 'true' || 'false' }}",
+        )
+        self.assertEqual(steps[cleanup_idx]["if"], "always() && steps.restore.outputs.should-rebuild == 'true'")
+        self.assertEqual(steps[cleanup_idx]["env"]["SRC_GUARD_SAFE"], "${{ steps.src-guard.outputs.safe }}")
         self.assertEqual(steps[upload_idx]["if"], "steps.assemble.outputs.published == 'true'")
         self.assertEqual(steps[upload_idx]["with"]["name"], "${{ inputs.artifact-name }}")
         id_check_step = steps[upload_idx + 1]
@@ -2389,9 +2421,9 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
                     "RELEASE_WORKFLOW": "release.yml",
                     "RELEASE_TAG": "v1.8.0",
                     "RELEASE_COMMIT": SHA_A,
-                    "ALLOW_MISSING_RELEASE_BUNDLE": "true",
-                    "RELEASE_BUNDLE_WAIT_SECONDS": "300",
-                    "REBUILD_MISSING_RELEASE_BUNDLE": "auto",
+                    "ALLOW_MISSING_RELEASE_BUNDLE": " true ",
+                    "RELEASE_BUNDLE_WAIT_SECONDS": "120",
+                    "REBUILD_MISSING_RELEASE_BUNDLE": "false",
                     "STUB_RESTORED": stub_restored,
                     "STUB_ARGS_FILE": str(args_file),
                     **({"STUB_ASSEMBLE_SHOULD_FAIL": "1"} if stub_restored == "false" else {}),
@@ -2410,13 +2442,14 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
                     )
 
             for label, allow_missing, rebuild_mode, stub_restored, expect_rc, expect_ready, expect_rebuild, expect_allow_flag in (
-                ("auto_strict_missing_rebuilds", "false", "auto", "false", 0, "false", "true", True),
-                ("auto_strict_restored_no_rebuild", "false", "auto", "true", 0, "true", "false", True),
-                ("auto_allow_missing_skips", "true", "auto", "false", 0, "false", "false", True),
-                ("true_overrides_allow_missing", "true", "true", "false", 0, "false", "true", True),
-                ("true_restored_no_rebuild", "true", "true", "true", 0, "true", "false", True),
+                ("default_empty_strict_fails", "", "", "false", 3, None, None, False),
+                ("default_empty_restored", "", "", "true", 0, "true", "false", False),
                 ("false_strict_fails", "false", "false", "false", 3, None, None, False),
                 ("false_allow_missing_skips", "true", "false", "false", 0, "false", "false", True),
+                ("whitespace_allow_missing_skips", " true ", " ", "false", 0, "false", "false", True),
+                ("true_strict_missing_rebuilds", "false", "true", "false", 0, "false", "true", True),
+                ("true_overrides_allow_missing", "true", "true", "false", 0, "false", "true", True),
+                ("true_restored_no_rebuild", "true", "true", "true", 0, "true", "false", True),
             ):
                 with self.subTest(rebuild_case=label):
                     restore_args_file = tmp_dir / f"rargs-{label}.json"
@@ -2435,7 +2468,7 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
                         "RELEASE_TAG": "v1.8.0",
                         "RELEASE_COMMIT": SHA_A,
                         "ALLOW_MISSING_RELEASE_BUNDLE": allow_missing,
-                        "RELEASE_BUNDLE_WAIT_SECONDS": "300",
+                        "RELEASE_BUNDLE_WAIT_SECONDS": "120",
                         "REBUILD_MISSING_RELEASE_BUNDLE": rebuild_mode,
                         "STUB_RESTORED": stub_restored,
                         "STUB_RESTORE_ARGS_FILE": str(restore_args_file),
@@ -2449,14 +2482,41 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
                         self.assertEqual(vals.get("ready"), expect_ready)
                         self.assertEqual(vals.get("should-rebuild"), expect_rebuild)
                         if expect_rebuild == "true":
-                            self.assertEqual(vals.get("main-dir"), str(runner_temp / "lpl-rebuilt-release-manual"))
+                            rebuilt_path = Path(vals["main-dir"])
+                            self.assertTrue(rebuilt_path.is_dir())
+                            self.assertTrue(str(rebuilt_path).startswith(str(runner_temp / "lpl-rebuilt-release-")))
                         else:
                             self.assertEqual(vals.get("main-dir"), str(tmp_dir / f"main-{label}"))
 
-            for bad_label, bad_rebuild, bad_tag, bad_commit, expected_err in (
-                ("invalid_rebuild_mode", "maybe", "v1.8.0", SHA_A, "Invalid rebuild-missing-release-bundle"),
-                ("invalid_release_tag", "auto", "1.8.0", SHA_A, "Invalid release-tag"),
-                ("invalid_release_commit", "auto", "v1.8.0", "main", "Invalid release-commit"),
+            no_temp_out = tmp_dir / "no-runner-temp.txt"
+            no_temp_out.write_text("", encoding="utf-8")
+            no_temp_env = {
+                k: v for k, v in os.environ.items() if k != "RUNNER_TEMP"
+            } | {
+                "GITHUB_OUTPUT": str(no_temp_out),
+                "GITHUB_TOKEN": "tok",
+                "ACTION_PATH": str(stub_dir),
+                "MAIN_DIR": str(tmp_dir / "main-notemp"),
+                "TARGET_REPO": REPO,
+                "DEFAULT_BRANCH": "main",
+                "RELEASE_WORKFLOW": "release.yml",
+                "RELEASE_TAG": "v1.8.0",
+                "RELEASE_COMMIT": SHA_A,
+                "ALLOW_MISSING_RELEASE_BUNDLE": "false",
+                "RELEASE_BUNDLE_WAIT_SECONDS": "120",
+                "REBUILD_MISSING_RELEASE_BUNDLE": "true",
+                "STUB_RESTORED": "false",
+            }
+            no_temp_proc = subprocess.run(["bash", "-c", restore_script], env=no_temp_env, capture_output=True, text=True, check=False)
+            self.assertNotEqual(no_temp_proc.returncode, 0)
+            self.assertIn("RUNNER_TEMP must be set", no_temp_proc.stderr)
+            self.assertEqual(no_temp_out.read_text(encoding="utf-8"), "")
+
+            for bad_label, bad_allow, bad_rebuild, bad_tag, bad_commit, expected_err in (
+                ("invalid_allow_missing", "True", "false", "v1.8.0", SHA_A, "Invalid allow-missing-release-bundle"),
+                ("invalid_rebuild_mode", "false", "auto", "v1.8.0", SHA_A, "Invalid rebuild-missing-release-bundle"),
+                ("invalid_release_tag", "false", "false", "1.8.0", SHA_A, "Invalid release-tag"),
+                ("invalid_release_commit", "false", "false", "v1.8.0", "main", "Invalid release-commit"),
             ):
                 with self.subTest(bad_release_case=bad_label):
                     out_f = tmp_dir / f"bad-{bad_label}.txt"
@@ -2475,8 +2535,8 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
                             "RELEASE_WORKFLOW": "release.yml",
                             "RELEASE_TAG": bad_tag,
                             "RELEASE_COMMIT": bad_commit,
-                            "ALLOW_MISSING_RELEASE_BUNDLE": "false",
-                            "RELEASE_BUNDLE_WAIT_SECONDS": "300",
+                            "ALLOW_MISSING_RELEASE_BUNDLE": bad_allow,
+                            "RELEASE_BUNDLE_WAIT_SECONDS": "120",
                             "REBUILD_MISSING_RELEASE_BUNDLE": bad_rebuild,
                             "STUB_RESTORED": "false",
                         },
@@ -2586,8 +2646,8 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
                         "RELEASE_TAG": "v1.8.0" if release_wf else "",
                         "RELEASE_COMMIT": SHA_A if release_wf else "",
                         "ALLOW_MISSING_RELEASE_BUNDLE": "true" if release_wf else "false",
-                        "RELEASE_BUNDLE_WAIT_SECONDS": "300",
-                        "REBUILD_MISSING_RELEASE_BUNDLE": "auto",
+                        "RELEASE_BUNDLE_WAIT_SECONDS": "120",
+                        "REBUILD_MISSING_RELEASE_BUNDLE": "false",
                         "STUB_RESTORED": stub_restored,
                         "STUB_ARGS_FILE": str(overlay_args),
                     }
@@ -2637,8 +2697,8 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
                             "RELEASE_TAG": "v1.8.0" if release_wf else "",
                             "RELEASE_COMMIT": SHA_A if release_wf else "",
                             "ALLOW_MISSING_RELEASE_BUNDLE": "true" if release_wf else "false",
-                            "RELEASE_BUNDLE_WAIT_SECONDS": "300",
-                            "REBUILD_MISSING_RELEASE_BUNDLE": "auto",
+                            "RELEASE_BUNDLE_WAIT_SECONDS": "120",
+                            "REBUILD_MISSING_RELEASE_BUNDLE": "false",
                             "STUB_RESTORED": "false",
                         },
                         capture_output=True,
@@ -2664,7 +2724,7 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
                 "RELEASE_TAG": "v1.8.0",
                 "RELEASE_COMMIT": SHA_A,
                 "ALLOW_MISSING_RELEASE_BUNDLE": "false",
-                "RELEASE_BUNDLE_WAIT_SECONDS": "300",
+                "RELEASE_BUNDLE_WAIT_SECONDS": "120",
                 "REBUILD_MISSING_RELEASE_BUNDLE": "false",
                 "STUB_RESTORE_FAIL": "1",
             }
@@ -2675,10 +2735,16 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
     def test_verify_release_dir_cli_and_rebuild_tag_guard(self) -> None:
         root = Path(__file__).resolve().parents[1]
         action = yaml.safe_load((root / ".github/actions/publish-pr-previews/action.yml").read_text())
+        guard_step = next(s for s in action["runs"]["steps"] if s.get("id") == "src-guard")
         rebuild_step = next(
             s for s in action["runs"]["steps"] if s.get("name") == "Rebuild release manual from exact release tag"
         )
-        self.assertEqual(rebuild_step["if"], "steps.restore.outputs.should-rebuild == 'true'")
+        cleanup_step = next(
+            s
+            for s in action["runs"]["steps"]
+            if s.get("name") == "Clean up fallback rebuild workspace and temporary manual"
+        )
+        self.assertEqual(rebuild_step["if"], "steps.restore.outputs.should-rebuild == 'true' && steps.src-guard.outputs.safe == 'true'")
         self.assertEqual(rebuild_step["working-directory"], ".lpl-release-manual-src")
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -2699,27 +2765,93 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
                 ])
             self.assertEqual(rc, 0)
 
-            bad_version = root_tmp / "bad-version"
-            bad_version.mkdir()
-            (bad_version / "index.html").write_text("<h1>v9.9.9</h1>", encoding="utf-8")
-            (bad_version / "build.json").write_text(
-                json.dumps({"edition": "release", "version": "9.9.9", "source_commit": SHA_A}),
+            outside = root_tmp / "outside.json"
+            outside.write_text(
+                json.dumps({"edition": "release", "version": "1.8.0", "source_commit": SHA_A}),
                 encoding="utf-8",
             )
-            with self.assertRaisesRegex(ValueError, "identity does not match"):
-                publish_pr_previews.verify_release_manual_dir(bad_version, "v1.8.0", SHA_A)
+            for label, setup in (
+                ("bad_version", lambda d: (d / "build.json").write_text(json.dumps({"edition": "release", "version": "9.9.9", "source_commit": SHA_A}), encoding="utf-8")),
+                ("bad_commit", lambda d: (d / "build.json").write_text(json.dumps({"edition": "release", "version": "1.8.0", "source_commit": SHA_B}), encoding="utf-8")),
+                ("bad_edition", lambda d: (d / "build.json").write_text(json.dumps({"edition": "preview", "version": "1.8.0", "source_commit": SHA_A}), encoding="utf-8")),
+                ("non_dict", lambda d: (d / "build.json").write_text("[]", encoding="utf-8")),
+                ("malformed_json", lambda d: (d / "build.json").write_text("{bad", encoding="utf-8")),
+                ("non_utf8", lambda d: (d / "build.json").write_bytes(b"\xff\xfe")),
+                ("missing_build_json", lambda d: None),
+                ("dir_build_json", lambda d: (d / "build.json").mkdir()),
+                ("symlink_build_json", lambda d: (d / "build.json").symlink_to(outside)),
+                ("fifo_build_json", lambda d: os.mkfifo(d / "build.json")),
+                ("descendant_symlink", lambda d: ((d / "extra").symlink_to(outside), (d / "build.json").write_text(json.dumps({"edition": "release", "version": "1.8.0", "source_commit": SHA_A}), encoding="utf-8"))),
+                ("symlink_index", lambda d: ((d / "index.html").unlink(), (d / "index.html").symlink_to(outside), (d / "build.json").write_text(json.dumps({"edition": "release", "version": "1.8.0", "source_commit": SHA_A}), encoding="utf-8"))),
+                ("dangling_pr_symlink", lambda d: ((d / "pr").symlink_to(root_tmp / "nonexistent"), (d / "build.json").write_text(json.dumps({"edition": "release", "version": "1.8.0", "source_commit": SHA_A}), encoding="utf-8"))),
+            ):
+                with self.subTest(verify_case=label):
+                    case_dir = root_tmp / f"case-{label}"
+                    case_dir.mkdir()
+                    (case_dir / "index.html").write_text("<h1>manual</h1>", encoding="utf-8")
+                    setup(case_dir)
+                    with self.assertRaises(ValueError):
+                        publish_pr_previews.verify_release_manual_dir(case_dir, "v1.8.0", SHA_A)
 
-            bad_edition = root_tmp / "bad-edition"
-            bad_edition.mkdir()
-            (bad_edition / "index.html").write_text("<h1>dev</h1>", encoding="utf-8")
-            (bad_edition / "build.json").write_text(
-                json.dumps({"edition": "preview", "version": "1.8.0", "source_commit": SHA_A}),
-                encoding="utf-8",
+            sym_dir = root_tmp / "sym-dir"
+            sym_dir.symlink_to(good)
+            with self.assertRaises(ValueError):
+                publish_pr_previews.verify_release_manual_dir(sym_dir, "v1.8.0", SHA_A)
+            with self.assertRaises(ValueError):
+                publish_pr_previews.verify_release_manual_dir(good, "1.8.0", SHA_A)
+            with self.assertRaises(ValueError):
+                publish_pr_previews.verify_release_manual_dir(good, "v1.8.0", "not-a-sha")
+
+            # src-guard rejects existing dir and symlink, and cleanup leaves them untouched.
+            ws_dir = root_tmp / "ws with spaces"
+            ws_dir.mkdir()
+            preexisting = ws_dir / ".lpl-release-manual-src"
+            preexisting.mkdir()
+            (preexisting / "keep.txt").write_text("keep", encoding="utf-8")
+            guard_out = root_tmp / "guard.txt"
+            guard_out.write_text("", encoding="utf-8")
+            guard_proc = subprocess.run(
+                ["bash", "-c", guard_step["run"]],
+                env={**os.environ, "GITHUB_WORKSPACE": str(ws_dir), "GITHUB_OUTPUT": str(guard_out)},
+                capture_output=True,
+                text=True,
+                check=False,
             )
-            with self.assertRaisesRegex(ValueError, "identity does not match"):
-                publish_pr_previews.verify_release_manual_dir(bad_edition, "v1.8.0", SHA_A)
+            self.assertNotEqual(guard_proc.returncode, 0)
+            self.assertIn("already exists", guard_proc.stderr)
+            self.assertEqual(guard_out.read_text(encoding="utf-8"), "")
+            rebuilt_tmp = Path(tempfile.mkdtemp(prefix="lpl-rebuilt-release-", dir=root_tmp))
+            cleanup_proc = subprocess.run(
+                ["bash", "-c", cleanup_step["run"]],
+                env={
+                    **os.environ,
+                    "GITHUB_WORKSPACE": str(ws_dir),
+                    "RUNNER_TEMP": str(root_tmp),
+                    "SRC_GUARD_SAFE": "",
+                    "REBUILT_DIR": str(rebuilt_tmp),
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(cleanup_proc.returncode, 0, msg=cleanup_proc.stderr)
+            self.assertTrue((preexisting / "keep.txt").is_file())
+            self.assertFalse(rebuilt_tmp.exists())
+            shutil.rmtree(preexisting)
+            preexisting.symlink_to(root_tmp / "dangling-target")
+            sym_guard_proc = subprocess.run(
+                ["bash", "-c", guard_step["run"]],
+                env={**os.environ, "GITHUB_WORKSPACE": str(ws_dir), "GITHUB_OUTPUT": str(guard_out)},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(sym_guard_proc.returncode, 0)
+            self.assertIn("already exists", sym_guard_proc.stderr)
+            preexisting.unlink()
 
-            repo_dir = root_tmp / "repo"
+            # Fallback rebuild rejects moved/mismatched tag.
+            repo_dir = ws_dir / ".lpl-release-manual-src"
             repo_dir.mkdir()
             subprocess.run(["git", "init", "-b", "main"], cwd=repo_dir, check=True, capture_output=True)
             subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, check=True)
@@ -2739,7 +2871,7 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
                     "RELEASE_TAG": "v1.8.0",
                     "RELEASE_COMMIT": SHA_A,
                     "INPUT_STATIC_DIRS": "docs/reports docs/static",
-                    "REBUILT_DIR": str(root_tmp / "out"),
+                    "REBUILT_DIR": str(root_tmp / "out-mismatch"),
                 },
                 capture_output=True,
                 text=True,
@@ -2747,6 +2879,64 @@ class PublishPrPreviewsContractTests(unittest.TestCase):
             )
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("does not resolve to expected release commit", proc.stderr)
+
+            # Fallback rebuild happy path for both lightweight and annotated tags inside a path with spaces.
+            fake_bin = root_tmp / "fake-bin"
+            fake_bin.mkdir()
+            task_log = root_tmp / "task-calls.jsonl"
+            (fake_bin / "task").write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                "from pathlib import Path\n"
+                "cmd = sys.argv[1]\n"
+                "with open(os.environ['TASK_LOG'], 'a', encoding='utf-8') as f:\n"
+                "    f.write(json.dumps({'cmd': cmd, 'MANUAL_VERSION': os.environ.get('MANUAL_VERSION'), 'SOURCE_COMMIT': os.environ.get('SOURCE_COMMIT'), 'MANUAL_STATIC_DIRS': os.environ.get('MANUAL_STATIC_DIRS')}) + '\\n')\n"
+                "if cmd == 'manual:build':\n"
+                "    html_dir = Path('artifacts/manual/html')\n"
+                "    html_dir.mkdir(parents=True, exist_ok=True)\n"
+                "    (html_dir / 'index.html').write_text('<h1>rebuilt</h1>', encoding='utf-8')\n"
+                "    (html_dir / 'build.json').write_text(json.dumps({'edition': 'release', 'version': os.environ['MANUAL_VERSION'], 'source_commit': os.environ['SOURCE_COMMIT']}), encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_bin / "task", 0o755)
+            for tag_kind, tag_name in (("lightweight", "v1.8.1"), ("annotated", "v1.8.2")):
+                with self.subTest(tag_kind=tag_kind):
+                    if tag_kind == "lightweight":
+                        subprocess.run(["git", "tag", tag_name], cwd=repo_dir, check=True)
+                    else:
+                        subprocess.run(["git", "tag", "-a", tag_name, "-m", "release"], cwd=repo_dir, check=True)
+                    task_log.write_text("", encoding="utf-8")
+                    rebuilt_out = Path(tempfile.mkdtemp(prefix="lpl-rebuilt-release-", dir=root_tmp))
+                    ok_proc = subprocess.run(
+                        ["bash", "-c", rebuild_step["run"]],
+                        cwd=repo_dir,
+                        env={
+                            **os.environ,
+                            "PATH": f"{fake_bin}:{os.environ['PATH']}",
+                            "TASK_LOG": str(task_log),
+                            "ACTION_PATH": str(root / ".github/actions/publish-pr-previews"),
+                            "RELEASE_TAG": tag_name,
+                            "RELEASE_COMMIT": actual_sha,
+                            "INPUT_STATIC_DIRS": "docs/reports docs/static",
+                            "REBUILT_DIR": str(rebuilt_out),
+                        },
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(ok_proc.returncode, 0, msg=ok_proc.stderr)
+                    calls = [json.loads(line) for line in task_log.read_text(encoding="utf-8").splitlines()]
+                    self.assertEqual([c["cmd"] for c in calls], ["manual:setup", "manual:build", "manual:verify"])
+                    for call in calls:
+                        self.assertEqual(call["MANUAL_VERSION"], tag_name[1:])
+                        self.assertEqual(call["SOURCE_COMMIT"], actual_sha)
+                    self.assertEqual(json.loads(calls[1]["MANUAL_STATIC_DIRS"]), ["docs/reports", "docs/static"])
+                    self.assertEqual(json.loads(calls[2]["MANUAL_STATIC_DIRS"]), ["docs/reports", "docs/static"])
+                    self.assertTrue((rebuilt_out / "index.html").is_file())
+                    self.assertEqual(json.loads((rebuilt_out / "build.json").read_text(encoding="utf-8"))["source_commit"], actual_sha)
+                    shutil.rmtree(rebuilt_out)
+                    shutil.rmtree(repo_dir / "artifacts")
+
 
 
 class OverlayMissingMessageTests(unittest.TestCase):
@@ -2986,8 +3176,8 @@ class OverlayMissingMessageTests(unittest.TestCase):
                     "RELEASE_TAG": "",
                     "RELEASE_COMMIT": "",
                     "ALLOW_MISSING_RELEASE_BUNDLE": "false",
-                    "RELEASE_BUNDLE_WAIT_SECONDS": "300",
-                    "REBUILD_MISSING_RELEASE_BUNDLE": "auto",
+                    "RELEASE_BUNDLE_WAIT_SECONDS": "120",
+                    "REBUILD_MISSING_RELEASE_BUNDLE": "false",
                     "STUB_ARGS_FILE": str(args_file),
                 },
                 capture_output=True,

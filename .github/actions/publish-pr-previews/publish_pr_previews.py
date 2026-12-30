@@ -11,9 +11,10 @@ files or `pr/`. Nothing here builds main, and a PR preview can never write
 outside its own `pr/<number>/` directory.
 
 Subcommands:
-  assemble         copy --main-dir and add previews into --output-dir
-  resolve-release  print the latest published release (tag, version, commit)
-  restore-release  restore the exact release Pages bundle for a tag and commit
+  assemble           copy --main-dir and add previews into --output-dir
+  resolve-release    print the latest published release (tag, version, commit)
+  restore-release    restore the exact release Pages bundle for a tag and commit
+  verify-release-dir verify a release manual directory matches its tag and commit
 """
 
 from __future__ import annotations
@@ -756,9 +757,11 @@ def write_missing_overlay_page(
 
 def check_main_dir(main_dir: Path) -> None:
     """Refuse to assemble a site whose main content is missing or collides with previews."""
-    if not (main_dir / "index.html").is_file():
+    index_path = main_dir / "index.html"
+    if index_path.is_symlink() or not index_path.is_file():
         raise ValueError(f"Main manual {main_dir} has no index.html; refusing to publish")
-    if (main_dir / "pr").exists():
+    pr_path = main_dir / "pr"
+    if pr_path.is_symlink() or pr_path.exists():
         raise ValueError(f"Main manual {main_dir} already has a pr/ entry; it is reserved for previews")
 
 
@@ -1014,8 +1017,28 @@ def verify_release_manual_dir(target: Path, tag: str, commit: str) -> None:
     match = RELEASE_TAG.fullmatch(tag)
     if not match or not SHA.fullmatch(commit):
         raise ValueError("Invalid identity for the release manual")
+    if target.is_symlink() or not target.is_dir():
+        raise ValueError(f"Release manual directory is missing or a symlink: {target}")
+    for root, dirs, files in os.walk(target, followlinks=False):
+        root_path = Path(root)
+        for name in (*dirs, *files):
+            entry = root_path / name
+            if entry.is_symlink():
+                raise ValueError(f"Release manual directory contains a symlink: {entry}")
     check_main_dir(target)
-    build = json.loads((target / "build.json").read_text(encoding="utf-8"))
+    build_path = target / "build.json"
+    if build_path.is_symlink():
+        raise ValueError(f"Release bundle metadata must not be a symlink: {build_path}")
+    try:
+        build_stat = build_path.lstat()
+    except OSError as exc:
+        raise ValueError(f"Release bundle metadata is missing or unreadable: {build_path}") from exc
+    if not stat.S_ISREG(build_stat.st_mode):
+        raise ValueError(f"Release bundle metadata must be a regular file: {build_path}")
+    try:
+        build = json.loads(build_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Release bundle metadata is invalid JSON: {build_path}") from exc
     if (
         not isinstance(build, dict)
         or build.get("edition") != "release"
