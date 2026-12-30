@@ -526,6 +526,7 @@ def is_trusted_default_branch_overlay_run(
     return run.get("conclusion") == "success"
 
 
+_RUN_VERDICTS = frozenset({"PASS", "FAIL", "INCONCLUSIVE", "NONE", "UNSUPPORTED"})
 _PARTIAL_LANE_STATUSES = frozenset({"recorded", "error", "missing"})
 _PARTIAL_LANE_FIELDS = (
     "robot",
@@ -700,136 +701,155 @@ def _extract_partial_overlay_bounded(zip_bytes: bytes, target_dir: Path) -> None
         raise ValueError("Overlay artifact archive contains no files")
 
 
+def _validate_dispatch(dispatch_dir: Path, entry: dict[str, Any]) -> None:
+    expected_dir = dispatch_dir.name
+    entry_lanes = entry.get("lanes")
+    if not isinstance(entry_lanes, list) or not entry_lanes:
+        raise ValueError(f"Overlay entry {expected_dir} must carry non-empty lane accounting")
+
+    if dispatch_dir.is_symlink() or not dispatch_dir.is_dir():
+        raise ValueError(f"Overlay missing dispatch directory {expected_dir}")
+    index_html = dispatch_dir / "index.html"
+    if index_html.is_symlink() or not index_html.is_file():
+        raise ValueError(f"Overlay missing {expected_dir}/index.html")
+    disk_lanes = _load_strict_json_file(dispatch_dir / "lanes.json")
+    if disk_lanes != entry_lanes:
+        raise ValueError(f"Overlay {expected_dir}/lanes.json does not match runs.json lanes")
+
+    seen_lanes: set[tuple[str, str]] = set()
+    seen_run_ids: set[str] = set()
+    for lane in entry_lanes:
+        if not isinstance(lane, dict):
+            raise ValueError("Overlay lane record must be an object")
+        for field in _PARTIAL_LANE_FIELDS:
+            if not isinstance(lane.get(field), str):
+                raise ValueError(f"Overlay lane record has invalid {field!r}")
+        robot = lane["robot"]
+        scenario = lane["scenario"]
+        if not robot or not scenario:
+            raise ValueError("Overlay lane record must identify robot and scenario")
+        key = (robot, scenario)
+        if key in seen_lanes:
+            raise ValueError(f"Duplicate overlay lane record for {robot}/{scenario}")
+        seen_lanes.add(key)
+
+        status = lane["status"]
+        if status not in _PARTIAL_LANE_STATUSES:
+            raise ValueError(f"Overlay lane {robot}/{scenario} has invalid status {status!r}")
+        lane_run_id = lane["run_id"]
+        verdict = lane["verdict"]
+        if lane_run_id:
+            if lane_run_id in seen_run_ids:
+                raise ValueError(
+                    f"Duplicate overlay run_id {lane_run_id!r} across lanes"
+                )
+            seen_run_ids.add(lane_run_id)
+        if status == "missing":
+            if lane_run_id or verdict:
+                raise ValueError(
+                    f"Missing overlay lane {robot}/{scenario} must not carry a run_id or verdict"
+                )
+        elif status == "recorded" or lane_run_id:
+            if not _is_safe_run_id(lane_run_id):
+                raise ValueError(f"Overlay lane {robot}/{scenario} has invalid run_id")
+            doc_verdict = _check_run_manifest(dispatch_dir, lane_run_id).get("verdict")
+            if not isinstance(doc_verdict, str) or doc_verdict not in _RUN_VERDICTS or verdict != doc_verdict:
+                raise ValueError(
+                    f"Overlay lane {robot}/{scenario} verdict {verdict!r} does not match a valid run.json verdict {doc_verdict!r}"
+                )
+        elif verdict not in ("", "ERROR"):
+            raise ValueError(f"Error overlay lane {robot}/{scenario} without run_id must not carry verdict {verdict!r}")
+
+    # Even zero-record overlays may contain an empty index, but never unaccounted runs.
+    index_path = dispatch_dir / "index.json"
+    indexed_manifests: dict[str, str] = {}
+    if index_path.exists() or seen_run_ids:
+        report_index = _load_strict_json_file(index_path)
+        raw_runs = report_index.get("runs") if isinstance(report_index, dict) else None
+        if not isinstance(raw_runs, list):
+            raise ValueError(f"Overlay {expected_dir}/index.json must list runs")
+        for item in raw_runs:
+            if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+                raise ValueError(f"Overlay {expected_dir}/index.json has invalid run entry")
+            item_id = item["id"]
+            if not _is_safe_run_id(item_id) or item_id in indexed_manifests:
+                raise ValueError(f"Overlay {expected_dir}/index.json has invalid or duplicate run id {item_id!r}")
+            manifest = item.get("manifest")
+            if manifest != f"runs/{item_id}/run.json":
+                raise ValueError(f"Overlay {expected_dir}/index.json entry {item_id!r} has mismatched manifest")
+            indexed_manifests[item_id] = manifest
+            if item_id in seen_run_ids and "verdict" in item:
+                if item["verdict"] != _check_run_manifest(dispatch_dir, item_id).get("verdict"):
+                    raise ValueError(f"Overlay index verdict mismatch for {item_id}")
+    if set(indexed_manifests) != seen_run_ids:
+        raise ValueError(f"Overlay {expected_dir}/index.json runs do not match lane accounting")
+    runs_root = dispatch_dir / "runs"
+    if runs_root.exists() and not runs_root.is_dir():
+        raise ValueError(f"Overlay {expected_dir}/runs is not a directory")
+    actual = {item.name for item in runs_root.iterdir()} if runs_root.is_dir() else set()
+    if actual != seen_run_ids:
+        raise ValueError(f"Overlay {expected_dir}/runs directories do not match lane accounting")
+
+
 def validate_partial_overlay_zip(
-    zip_bytes: bytes, *, run: dict[str, Any], stage_parent: Path | None = None
+    zip_bytes: bytes,
+    *,
+    run: dict[str, Any],
+    stage_parent: Path | None = None,
+    get_json: GetJson | None = None,
 ) -> None:
-    """Independently verify overlay archive identity, lane accounting, and recorded manifests."""
-    run_id_int = _parse_positive_int(run.get("id"), field_name="run.id")
-    attempt_int = _parse_positive_int(run.get("run_attempt"), field_name="run.run_attempt", default=1)
-    run_id = str(run_id_int)
-    attempt = str(attempt_int)
+    """Verify every dispatch against workflow identity and complete lane accounting."""
+    run_id = _parse_positive_int(run.get("id"), field_name="run.id")
+    attempt = _parse_positive_int(run.get("run_attempt"), field_name="run.run_attempt", default=1)
     head_sha = str(run.get("head_sha") or "")
     if not SHA.fullmatch(head_sha):
         raise ValueError("Overlay workflow run is missing valid head_sha")
     expected_dir = f"{run_id}-{attempt}"
-
     temp_dir_arg = str(stage_parent) if stage_parent is not None else None
     with tempfile.TemporaryDirectory(prefix="partial-overlay-check-", dir=temp_dir_arg) as stage:
         stage_root = Path(stage).resolve()
         _extract_partial_overlay_bounded(zip_bytes, stage_root)
-
         runs_meta = _load_strict_json_file(stage_root / "runs.json")
         if not isinstance(runs_meta, list) or not runs_meta:
             raise ValueError("Overlay runs.json must be a non-empty list")
-        if not all(isinstance(item, dict) for item in runs_meta):
-            raise ValueError("Overlay runs.json entries must be objects")
-        matches = [entry for entry in runs_meta if str(entry.get("dir") or "") == expected_dir]
-        if len(matches) != 1:
+        seen_dirs: set[str] = set()
+        for entry in runs_meta:
+            if not isinstance(entry, dict):
+                raise ValueError("Overlay runs.json entries must be objects")
+            rid = _parse_positive_int(entry.get("run_id"), field_name="entry.run_id")
+            att = _parse_positive_int(entry.get("run_attempt"), field_name="entry.run_attempt")
+            dirname = f"{rid}-{att}"
+            if entry.get("dir") != dirname or dirname in seen_dirs:
+                raise ValueError(f"Invalid or duplicate overlay dispatch {dirname}")
+            seen_dirs.add(dirname)
+            if entry.get("commit") != head_sha:
+                raise ValueError(f"Overlay entry commit mismatch for {dirname}")
+            if dirname != expected_dir:
+                # Producer carries earlier dispatches of this exact head. Validate the
+                # exact attempt using the already-authorized read-only Actions client.
+                if (rid, att) >= (run_id, attempt) or get_json is None:
+                    raise ValueError(f"Unverified historical overlay dispatch {dirname}")
+                repo = (run.get("repository") or {}).get("full_name")
+                if not repo:
+                    raise ValueError(f"Missing repository for historical dispatch {dirname}")
+                prior = get_json(f"{API}/repos/{repo}/actions/runs/{rid}/attempts/{att}")
+                if (
+                    not isinstance(prior, dict)
+                    or prior.get("id") != rid
+                    or prior.get("run_attempt") != att
+                    or prior.get("head_branch") != run.get("head_branch")
+                    or prior.get("path") != run.get("path")
+                    or not is_trusted_overlay_run(
+                        prior, repo, head_sha, allow_partial=True, workflow=str(run.get("path") or "")
+                    )
+                ):
+                    raise ValueError(f"Unverified historical overlay dispatch {dirname}")
+            _validate_dispatch(stage_root / dirname, entry)
+        if expected_dir not in seen_dirs:
             raise ValueError(f"Overlay runs.json must contain exactly one entry for {expected_dir}")
-        entry = matches[0]
-        if str(entry.get("run_id") or "") != run_id:
-            raise ValueError(f"Overlay entry run_id mismatch for {expected_dir}")
-        if str(entry.get("run_attempt") or "") != attempt:
-            raise ValueError(f"Overlay entry run_attempt mismatch for {expected_dir}")
-        if entry.get("commit") != head_sha:
-            raise ValueError(f"Overlay entry commit mismatch for {expected_dir}")
-
-        entry_lanes = entry.get("lanes")
-        if not isinstance(entry_lanes, list) or not entry_lanes:
-            raise ValueError(f"Overlay entry {expected_dir} must carry non-empty lane accounting")
-
-        dispatch_dir = stage_root / expected_dir
-        if dispatch_dir.is_symlink() or not dispatch_dir.is_dir():
-            raise ValueError(f"Overlay missing dispatch directory {expected_dir}")
-        index_html = dispatch_dir / "index.html"
-        if index_html.is_symlink() or not index_html.is_file():
-            raise ValueError(f"Overlay missing {expected_dir}/index.html")
-        disk_lanes = _load_strict_json_file(dispatch_dir / "lanes.json")
-        if disk_lanes != entry_lanes:
-            raise ValueError(f"Overlay {expected_dir}/lanes.json does not match runs.json lanes")
-
-        seen_lanes: set[tuple[str, str]] = set()
-        seen_run_ids: set[str] = set()
-        indexed_manifests: dict[str, str] | None = None
-        for lane in entry_lanes:
-            if not isinstance(lane, dict):
-                raise ValueError("Overlay lane record must be an object")
-            for field in _PARTIAL_LANE_FIELDS:
-                if not isinstance(lane.get(field), str):
-                    raise ValueError(f"Overlay lane record has invalid {field!r}")
-            robot = lane["robot"]
-            scenario = lane["scenario"]
-            if not robot or not scenario:
-                raise ValueError("Overlay lane record must identify robot and scenario")
-            key = (robot, scenario)
-            if key in seen_lanes:
-                raise ValueError(f"Duplicate overlay lane record for {robot}/{scenario}")
-            seen_lanes.add(key)
-
-            status = lane["status"]
-            if status not in _PARTIAL_LANE_STATUSES:
-                raise ValueError(f"Overlay lane {robot}/{scenario} has invalid status {status!r}")
-            lane_run_id = lane["run_id"]
-            verdict = lane["verdict"]
-            if lane_run_id:
-                if lane_run_id in seen_run_ids:
-                    raise ValueError(
-                        f"Duplicate overlay run_id {lane_run_id!r} across lanes"
-                    )
-                seen_run_ids.add(lane_run_id)
-            if status == "missing":
-                if lane_run_id or verdict:
-                    raise ValueError(
-                        f"Missing overlay lane {robot}/{scenario} must not carry a run_id or verdict"
-                    )
-            elif status == "recorded":
-                if not _is_safe_run_id(lane_run_id):
-                    raise ValueError(f"Recorded overlay lane {robot}/{scenario} has invalid run_id")
-                if indexed_manifests is None:
-                    report_index = _load_strict_json_file(dispatch_dir / "index.json")
-                    raw_runs = report_index.get("runs") if isinstance(report_index, dict) else None
-                    if not isinstance(raw_runs, list):
-                        raise ValueError(f"Overlay {expected_dir}/index.json must list runs")
-                    indexed_manifests = {}
-                    for item in raw_runs:
-                        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
-                            raise ValueError(f"Overlay {expected_dir}/index.json has invalid run entry")
-                        item_id = item["id"]
-                        if item_id in indexed_manifests:
-                            raise ValueError(
-                                f"Overlay {expected_dir}/index.json has duplicate run id {item_id!r}"
-                            )
-                        manifest = item.get("manifest")
-                        if not isinstance(manifest, str):
-                            raise ValueError(
-                                f"Overlay {expected_dir}/index.json entry {item_id!r} missing manifest"
-                            )
-                        indexed_manifests[item_id] = manifest
-                expected_manifest = f"runs/{lane_run_id}/run.json"
-                if indexed_manifests.get(lane_run_id) != expected_manifest:
-                    raise ValueError(
-                        f"Recorded overlay lane {robot}/{scenario} run {lane_run_id} missing or mismatched manifest in index.json"
-                    )
-                run_doc = _check_run_manifest(dispatch_dir, lane_run_id)
-                doc_verdict = run_doc.get("verdict")
-                if isinstance(doc_verdict, str) and doc_verdict and verdict != doc_verdict:
-                    raise ValueError(
-                        f"Recorded overlay lane {robot}/{scenario} verdict {verdict!r} does not match run.json {doc_verdict!r}"
-                    )
-                if not verdict:
-                    raise ValueError(
-                        f"Recorded overlay lane {robot}/{scenario} is missing verdict"
-                    )
-            elif status == "error":
-                if not lane_run_id:
-                    if verdict not in ("", "ERROR"):
-                        raise ValueError(
-                            f"Error overlay lane {robot}/{scenario} without run_id must not carry verdict {verdict!r}"
-                        )
-                else:
-                    if not _is_safe_run_id(lane_run_id):
-                        raise ValueError(f"Error overlay lane {robot}/{scenario} has invalid run_id")
-                    _check_run_manifest(dispatch_dir, lane_run_id)
+        actual = {item.name for item in stage_root.iterdir() if item.name not in ("runs.json", "index.html")}
+        if actual != seen_dirs:
+            raise ValueError("Overlay archive contains unaccounted dispatch entries")
 
 
 def _is_https_url(url: str) -> bool:
@@ -890,7 +910,7 @@ def _find_overlay_artifact_in_runs(
                         try:
                             zip_bytes = get_bytes(cleaned_url)
                             validate_partial_overlay_zip(
-                                zip_bytes, run=run, stage_parent=stage_parent
+                                zip_bytes, run=run, stage_parent=stage_parent, get_json=get_json
                             )
                         except (
                             urllib.error.URLError,

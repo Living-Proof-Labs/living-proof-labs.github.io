@@ -3623,6 +3623,99 @@ class PartialOverlayTests(unittest.TestCase):
             zf.writestr("900-1/lanes.json", json.dumps(lanes))
         publish_pr_previews.validate_partial_overlay_zip(buf.getvalue(), run=self._run())
 
+    def _rewrite_archive(self, archive: bytes, replacements: dict[str, bytes]) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(archive)) as src, zipfile.ZipFile(buf, "w") as dst:
+            for info in src.infolist():
+                if info.filename not in replacements:
+                    dst.writestr(info, src.read(info))
+            for name, contents in replacements.items():
+                dst.writestr(name, contents)
+        return buf.getvalue()
+
+    def test_partial_overlay_rejects_unaccounted_data(self) -> None:
+        lanes = [_make_lane(0), _make_lane(1, status="missing")]
+        archive = _make_partial_overlay_zip(commit=self.SHA, lanes=lanes)
+        for label, candidate in (
+            ("missing verdict", self._rewrite_archive(archive, {
+                "900-1/runs/run-00/run.json": b'{"id":"run-00"}',
+            })),
+            ("extra indexed run", _make_partial_overlay_zip(
+                commit=self.SHA, lanes=lanes, recorded_runs=["run-00", "extra"],
+            )),
+            ("unindexed run directory", self._rewrite_archive(archive, {
+                "900-1/runs/extra/run.json": b'{"id":"extra","verdict":"PASS"}',
+            })),
+            ("invalid matching verdict", self._rewrite_archive(
+                _make_partial_overlay_zip(commit=self.SHA, lanes=[_make_lane(0, verdict="UNKNOWN")]),
+                {"900-1/runs/run-00/run.json": b'{"id":"run-00","verdict":"UNKNOWN"}'},
+            )),
+            ("unlisted dispatch directory", self._rewrite_archive(archive, {
+                "899-1/index.html": b"<p>unverified</p>",
+            })),
+        ):
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                publish_pr_previews.validate_partial_overlay_zip(candidate, run=self._run())
+
+    def test_historical_dispatch_needs_trusted_exact_attempt_and_valid_accounting(self) -> None:
+        lanes = [_make_lane(0)]
+        archive = _make_partial_overlay_zip(commit=self.SHA, lanes=lanes)
+        prior = _make_partial_overlay_zip(run_id="899", commit=self.SHA, lanes=[
+            _make_lane(1, status="error", run_id="run-01", verdict="PASS")
+        ], recorded_runs=["run-01"])
+        with zipfile.ZipFile(io.BytesIO(prior)) as zf:
+            replacements = {name: zf.read(name) for name in zf.namelist() if name != "runs.json"}
+            prior_meta = json.loads(zf.read("runs.json"))
+        with zipfile.ZipFile(io.BytesIO(archive)) as zf:
+            replacements["runs.json"] = json.dumps(json.loads(zf.read("runs.json")) + prior_meta).encode()
+        history = self._rewrite_archive(archive, replacements)
+        expected = f"https://api.github.com/repos/{self.REPO}/actions/runs/899/attempts/1"
+        def fetch(url: str) -> dict[str, object]:
+            self.assertEqual(url, expected)
+            return self._run(id=899, conclusion="success")
+
+        with self.assertRaises(ValueError):
+            publish_pr_previews.validate_partial_overlay_zip(history, run=self._run())
+        publish_pr_previews.validate_partial_overlay_zip(history, run=self._run(), get_json=fetch)
+        for invalid in (
+            self._run(id=899, run_attempt=2),
+            self._run(id=899, conclusion="cancelled"),
+            self._run(id=899, head_sha="b" * 40),
+            self._run(id=899, path=".github/workflows/other.yml"),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                publish_pr_previews.validate_partial_overlay_zip(history, run=self._run(), get_json=lambda _: invalid)
+        missing_error_index = self._rewrite_archive(history, {"899-1/index.json": b'{"runs":[]}'})
+        with self.assertRaises(ValueError):
+            publish_pr_previews.validate_partial_overlay_zip(missing_error_index, run=self._run(), get_json=fetch)
+
+        # Exercise the same candidate discovery and publication entrypoint as the action.
+        def get_json(url: str) -> dict[str, object]:
+            if url == expected:
+                return fetch(url)
+            if "/workflows/scenarios.yml/runs?" in url:
+                return {"workflow_runs": [self._run()]}
+            if "/runs/900/artifacts?" in url:
+                return {"artifacts": [{"id": 50, "name": "pr-preview-reports", "expired": False,
+                    "archive_download_url": "https://api.github.com/repos/x/y/artifacts/50/zip"}]}
+            if "/pulls?state=open" in url:
+                return []  # type: ignore[return-value]
+            raise AssertionError(url)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            main_dir = Path(tmp) / "main"
+            main_dir.mkdir()
+            (main_dir / "index.html").write_text("<h1>Manual</h1>", encoding="utf-8")
+            out_dir = Path(tmp) / "site"
+            publish_pr_previews.assemble_site(
+                self.REPO, "verify.yml", main_dir, out_dir, get_json, lambda _: history,
+                overlay_workflow="scenarios.yml", overlay_artifact="pr-preview-reports",
+                overlay_subdir="scenarios", overlay_default_branch=True, default_branch="main",
+                overlay_allow_partial=True,
+            )
+            self.assertTrue((out_dir / "scenarios" / "899-1" / "runs" / "run-01" / "run.json").is_file())
+            self.assertTrue((out_dir / "scenarios" / "900-1" / "runs" / "run-00" / "run.json").is_file())
+
     def test_partial_mode_rejects_non_completed_cancelled_timed_out_and_wrong_path(self) -> None:
         self.assertFalse(
             publish_pr_previews.is_trusted_default_branch_overlay_run(
