@@ -28,6 +28,7 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -1674,6 +1675,51 @@ def restore_release(
     )
 
 
+def prepare_size_guard(version: str, temp: Path) -> Path:
+    """Install the pinned shared reporter before assembling the combined site."""
+    if len(version.split(".")) != 3 or not all(part.isascii() and part.isdigit() for part in version.split(".")):
+        raise ValueError("size-guard-reporter-version must be an exact version such as 5.24.0")
+    uv = shutil.which("uv")
+    if not uv:
+        raise RuntimeError("uv is required to run the combined site size guard")
+    env_dir = temp / "reporter"
+    subprocess.run([uv, "venv", "--python", sys.executable, str(env_dir)], check=True, stdout=sys.stderr)
+    subprocess.run(
+        [
+            uv,
+            "pip",
+            "install",
+            "--python",
+            str(env_dir / "bin" / "python"),
+            f"livingproof-reporter=={version}",
+        ],
+        check=True,
+        stdout=sys.stderr,
+    )
+    return env_dir / "bin" / "livingproof-reporter"
+
+
+def run_size_guard(
+    reporter: Path,
+    output: Path,
+    overlay: str,
+    max_site_size_mb: str,
+    compress: bool,
+) -> None:
+    command = [str(reporter), "enforce-site-size", f"--site-dir={output}"]
+    if overlay:
+        first = PurePosixPath(overlay).parts[0].lower()
+        if first not in ("reports", "pr"):
+            command.append(f"--overlay={overlay}")
+    if max_site_size_mb:
+        command.append(f"--max-site-size-mb={max_site_size_mb}")
+    if compress:
+        command.append("--compress-trial-data")
+    result = subprocess.run(command, check=False)
+    if result.returncode:
+        raise SystemExit(result.returncode)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1725,6 +1771,22 @@ def main(argv: list[str] | None = None) -> int:
             "(never cancelled or timed_out) after validating workflow path, ref/SHA, run ID/attempt, "
             "and lane accounting"
         ),
+    )
+
+    assemble.add_argument(
+        "--size-guard-reporter-version",
+        default="",
+        help="Exact livingproof-reporter version to use to enforce the combined site size limit",
+    )
+    assemble.add_argument(
+        "--max-site-size-mb",
+        default="",
+        help="Combined site size limit in MB for the size guard (reporter default: 950)",
+    )
+    assemble.add_argument(
+        "--size-guard-compress-trial-data",
+        action="store_true",
+        help="Compress the combined site before pruning if it exceeds the size limit",
     )
 
     release = sub.add_parser("resolve-release", help="Resolve the latest published release")
@@ -1803,21 +1865,35 @@ def main(argv: list[str] | None = None) -> int:
         _write_outputs({"restored": "true"})
         return 0
 
-    assemble_site(
-        args.repo,
-        args.workflow,
-        args.main_dir,
-        args.output_dir,
-        get_json,
-        get_bytes,
-        overlay_workflow=args.overlay_workflow,
-        overlay_artifact=args.overlay_artifact,
-        overlay_subdir=args.overlay_subdir,
-        overlay_default_branch=args.overlay_default_branch,
-        default_branch=args.default_branch,
-        overlay_missing_message=args.overlay_missing_message,
-        overlay_allow_partial=args.overlay_allow_partial,
-    )
+    enabled = bool(args.size_guard_reporter_version)
+    if not enabled and (args.max_site_size_mb or args.size_guard_compress_trial_data):
+        parser.error("--max-site-size-mb and --size-guard-compress-trial-data require --size-guard-reporter-version")
+    with tempfile.TemporaryDirectory(prefix="lpl-size-guard-") as guard_tmp:
+        reporter = prepare_size_guard(args.size_guard_reporter_version, Path(guard_tmp)) if enabled else None
+        assemble_site(
+            args.repo,
+            args.workflow,
+            args.main_dir,
+            args.output_dir,
+            get_json,
+            get_bytes,
+            overlay_workflow=args.overlay_workflow,
+            overlay_artifact=args.overlay_artifact,
+            overlay_subdir=args.overlay_subdir,
+            overlay_default_branch=args.overlay_default_branch,
+            default_branch=args.default_branch,
+            overlay_missing_message=args.overlay_missing_message,
+            overlay_allow_partial=args.overlay_allow_partial,
+        )
+        if reporter is not None:
+            overlay = args.overlay_subdir if args.overlay_workflow else ""
+            run_size_guard(
+                reporter,
+                args.output_dir,
+                overlay,
+                args.max_site_size_mb,
+                args.size_guard_compress_trial_data,
+            )
     return 0
 
 

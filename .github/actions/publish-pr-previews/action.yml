@@ -72,6 +72,23 @@ inputs:
       enable for workflows that emit runs.json and lanes.json.
     required: false
     default: 'false'
+  size-guard-reporter-version:
+    description: >-
+      Exact livingproof-reporter version that enforces the size limit on the
+      combined site after overlays and pull request previews are added.
+      Empty disables this additional check.
+    required: false
+    default: ''
+  max-site-size-mb:
+    description: Combined site size limit in MB. Empty uses the reporter default of 950.
+    required: false
+    default: ''
+  size-guard-compress-trial-data:
+    description: >-
+      When 'true', the size guard compresses an oversized combined site before
+      pruning report versions.
+    required: false
+    default: 'false'
   release-workflow:
     description: >-
       Deprecated: omit this input and pass main-dir from a verified release-tag
@@ -389,6 +406,12 @@ runs:
         rm -rf "${REBUILT_DIR}"
         mkdir -p "${REBUILT_DIR}"
         cp -a artifacts/manual/html/. "${REBUILT_DIR}/"
+    - name: Set up uv for the combined site size guard
+      if: inputs.size-guard-reporter-version != '' && (steps.restore.outputs.ready == 'true' || steps.restore.outputs.should-rebuild == 'true')
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      with:
+        python-version: ${{ inputs.python-version }}
+        enable-cache: false
     - name: Assemble the release manual and open PR previews
       id: assemble
       shell: bash
@@ -407,6 +430,9 @@ runs:
         OVERLAY_ALLOW_PARTIAL: ${{ inputs.overlay-allow-partial }}
         TARGET_REPO: ${{ github.repository }}
         DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        SIZE_GUARD_REPORTER_VERSION: ${{ inputs.size-guard-reporter-version }}
+        MAX_SITE_SIZE_MB: ${{ inputs.max-site-size-mb }}
+        SIZE_GUARD_COMPRESS_TRIAL_DATA: ${{ inputs.size-guard-compress-trial-data }}
       run: |
         set -euo pipefail
         if [[ "$SHOULD_ASSEMBLE" != "true" ]]; then
@@ -459,6 +485,17 @@ runs:
           assemble_args+=(
             "--overlay-missing-message=${overlay_missing_message}"
           )
+        fi
+        case "${SIZE_GUARD_COMPRESS_TRIAL_DATA:-false}" in
+          true) assemble_args+=(--size-guard-compress-trial-data) ;;
+          false|"") ;;
+          *) echo "size-guard-compress-trial-data must be 'true' or 'false'" >&2; exit 1 ;;
+        esac
+        if [[ -n "${SIZE_GUARD_REPORTER_VERSION:-}" ]]; then
+          assemble_args+=("--size-guard-reporter-version=${SIZE_GUARD_REPORTER_VERSION}")
+        fi
+        if [[ -n "${MAX_SITE_SIZE_MB:-}" ]]; then
+          assemble_args+=("--max-site-size-mb=${MAX_SITE_SIZE_MB}")
         fi
         python3 "${ACTION_PATH}/publish_pr_previews.py" assemble "${assemble_args[@]}"
         echo "published=true" >> "$GITHUB_OUTPUT"
