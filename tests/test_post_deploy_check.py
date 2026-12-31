@@ -83,7 +83,11 @@ class PostDeployCheckTests(unittest.TestCase):
         deploy = yaml.safe_load(WORKFLOW.read_text())['jobs']['deploy']
         self.assertEqual(deploy['steps'][-1]['uses'], './.github/actions/deploy-pages')
         action = yaml.safe_load((ROOT / '.github/actions/deploy-pages/action.yml').read_text())
-        self.assertTrue(re.match(r'actions/deploy-pages@', action['runs']['steps'][-1]['uses']))
+        legacy_retry = next(step for step in action['runs']['steps'] if step.get('id') == 'deploy_retry')
+        self.assertTrue(re.match(r'actions/deploy-pages@', legacy_retry['uses']))
+        exact = next(step for step in action['runs']['steps'] if step.get('id') == 'artifact_deploy')
+        self.assertEqual(exact['if'], "inputs.artifact_id != ''")
+        self.assertIn('identity.py', exact['run'])
 
     def test_the_job_also_verifies_workflow_dispatch_delivery_retries(self):
         spec = job()
