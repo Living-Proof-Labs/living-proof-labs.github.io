@@ -215,6 +215,15 @@ Rules the pieces enforce together:
    include `github.event.repository.default_branch` (for example, `schedule`
    events omit it).
 3. **One deployer lock.** Every deployment of a repository's site runs inside the
+
+   To enforce the 950 MB limit after overlays and pull request previews are
+   added, set `size-guard-reporter-version` to a released
+   `livingproof-reporter` that provides `enforce-site-size`. The action installs
+   that version in an isolated environment. `max-site-size-mb` changes the limit,
+   and `size-guard-compress-trial-data: 'true'` compresses an oversized site before
+   pruning older report versions. Every pruned version is logged with the reason
+   and sizes. If the newest and protected versions cannot fit, publishing stops
+   before upload.
    concurrency group `repository-manual-pages` (cancel-in-progress is off) and
    assembles *main plus the current open previews* inside that lock. A release's own
    deploy job calls the same `publish-pr-previews` action on its release artifact, so a release
