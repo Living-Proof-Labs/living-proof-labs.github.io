@@ -110,11 +110,17 @@ class ContainerRunTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse([c for c in self.calls() if c[0] == 'exec'])
 
-    def test_missing_docker_outside_a_container_fails_start(self):
+    def test_missing_docker_fails_start_unless_the_job_is_already_containerised(self):
         empty = Path(self.tmp.name) / 'empty-bin'
         empty.mkdir()
         result = self.runner('start', PATH=str(empty))
-        self.assertNotEqual(result.returncode, 0)
+        mode_file = self.runner_temp / 'livingproof-build-manual' / 'mode'
+        if load_runner().inside_container():
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(mode_file.read_text().strip(), 'job-container')
+        else:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(mode_file.exists())
 
 
 if __name__ == '__main__':
