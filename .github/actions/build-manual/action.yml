@@ -5,9 +5,9 @@ description: >-
   pipeline for both pull request previews and release Pages deployments.
 inputs:
   release-retention-days:
-    description: Days to retain the exact Pages bundle for preview republishing.
+    description: Days to retain the exact Pages bundle for same-day preview republishing.
     required: false
-    default: '90'
+    default: '1'
   mode:
     description: Build mode ('preview' or 'release').
     required: false

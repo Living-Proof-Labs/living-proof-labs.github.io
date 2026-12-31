@@ -73,7 +73,11 @@ inputs:
     required: false
     default: 'false'
   release-workflow:
-    description: When set, restore the exact release Pages artifact instead of using main-dir.
+    description: >-
+      Deprecated: omit this input and pass main-dir from a verified release-tag
+      rebuild instead of restoring a prior release workflow's Actions artifact.
+      Kept temporarily for unmigrated callers; will be removed once all
+      consumers migrate.
     required: false
     default: ''
   release-tag:
@@ -254,6 +258,7 @@ runs:
           } >> "$GITHUB_OUTPUT"
           exit 0
         fi
+        echo "::warning::The 'release-workflow' input on publish-pr-previews is deprecated; omit it and rebuild from the verified release tag instead."
         if ! [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
           echo "Invalid release-tag: '${RELEASE_TAG}' (expected vX.Y.Z)" >&2
           exit 1

@@ -238,8 +238,8 @@ repository; the shared workflow pins its own helper actions to a commit of this
 repository too, so changing a helper means a follow-up bump of that pin.
 
 `.github/actions/build-manual` retains each release Pages bundle for
-`release-retention-days` (default `90`). When `release-workflow` is set,
-`.github/actions/publish-pr-previews` waits up to
+`release-retention-days` (default `1`). When the deprecated `release-workflow`
+input is set, `.github/actions/publish-pr-previews` waits up to
 `release-bundle-wait-seconds` (default `120`) for an active release workflow run
 on the release commit to upload its Pages bundle, and settles same-run readback
 by `artifact-name` before returning. Callers whose `build-manual` runs outside
