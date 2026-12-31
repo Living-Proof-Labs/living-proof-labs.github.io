@@ -91,18 +91,6 @@ runs:
             exit 1
             ;;
         esac
-    - name: Set up uv and Python
-      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-      with:
-        python-version: ${{ inputs.python-version }}
-        enable-cache: true
-    - name: Set up Task
-      uses: go-task/setup-task@a00fbb05ce67b35648be3c78cbc9fd85354c757e # v2.2.0
-      with:
-        version: ${{ inputs.task-version }}
-    - name: Install manual tools
-      shell: bash
-      run: task manual:setup
     - name: Stage shared docs theme
       id: brand
       shell: bash
@@ -112,6 +100,7 @@ runs:
       run: |
         set -euo pipefail
         brand_css="${ACTION_PATH}/../../../brand/docs/brand.css"
+        echo "brand_source=$(realpath "${brand_css}")" >> "${GITHUB_OUTPUT}"
         if [[ ! -f "${brand_css}" ]]; then
           echo "Missing shared stylesheet: ${brand_css}" >&2
           exit 1
@@ -119,6 +108,16 @@ runs:
         mkdir -p "$(dirname "${DEST_PATH}")"
         cp "${brand_css}" "${DEST_PATH}"
         echo "brand_css=${DEST_PATH}" >> "${GITHUB_OUTPUT}"
+    - name: Start the browser-development container
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: python3 "${ACTION_PATH}/container_run.py" start
+    - name: Install manual tools
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: python3 "${ACTION_PATH}/container_run.py" run task manual:setup
     - name: Resolve static asset passthrough
       id: static-env
       shell: bash
@@ -138,10 +137,12 @@ runs:
     - name: Build repository manual
       shell: bash
       env:
+        ACTION_PATH: ${{ github.action_path }}
         MANUAL_VERSION: ${{ inputs.version }}
         SOURCE_COMMIT: ${{ inputs.source-commit }}
         MANUAL_STATIC_DIRS: ${{ steps.static-env.outputs.static_dirs }}
-      run: task manual:build
+        MANUAL_BRAND_STAGED: ${{ steps.brand.outputs.brand_source }}
+      run: python3 "${ACTION_PATH}/container_run.py" run task manual:build
     - name: Copy static assets into built manual
       shell: bash
       env:
@@ -151,7 +152,7 @@ runs:
         INPUT_STATIC_DESTINATION: ${{ inputs.static-destination }}
       run: |
         set -euo pipefail
-        python3 "${ACTION_PATH}/static_passthrough.py" copy \
+        python3 "${ACTION_PATH}/container_run.py" run python3 "${ACTION_PATH}/static_passthrough.py" copy \
           --workspace=. \
           --html-dir=artifacts/manual/html \
           --static-dirs="${INPUT_STATIC_DIRS}" \
@@ -159,7 +160,12 @@ runs:
           --static-destination="${INPUT_STATIC_DESTINATION}"
     - name: Verify repository manual
       shell: bash
-      run: task manual:verify
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        MANUAL_VERSION: ${{ inputs.version }}
+        SOURCE_COMMIT: ${{ inputs.source-commit }}
+        MANUAL_BRAND_STAGED: ${{ steps.brand.outputs.brand_source }}
+      run: python3 "${ACTION_PATH}/container_run.py" run task manual:verify
     - name: Upload pull request manual preview
       if: ${{ !cancelled() && inputs.mode == 'preview' }}
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -203,3 +209,9 @@ runs:
         path: ${{ runner.temp }}/artifact.tar
         retention-days: ${{ inputs.release-retention-days }}
         if-no-files-found: error
+    - name: Stop the browser-development container
+      if: ${{ always() }}
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: python3 "${ACTION_PATH}/container_run.py" stop
