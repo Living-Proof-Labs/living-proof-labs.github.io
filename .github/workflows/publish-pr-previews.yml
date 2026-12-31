@@ -37,7 +37,7 @@ on:
         type: string
         default: ''
       release-workflow:
-        description: Use this release workflow's exact Pages artifact as main instead of rebuilding.
+        description: Deprecated; omit this input to rebuild the released manual from its verified release tag instead of restoring an Actions artifact.
         required: false
         type: string
         default: ''

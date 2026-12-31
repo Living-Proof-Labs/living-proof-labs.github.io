@@ -60,7 +60,7 @@ class BuildManualActionTests(unittest.TestCase):
         ):
             self.assertIn(required_input, action['inputs'])
         self.assertEqual(action['inputs']['static-dirs']['default'], 'docs/reports docs/static')
-        self.assertEqual(action['inputs']['release-retention-days']['default'], '90')
+        self.assertEqual(action['inputs']['release-retention-days']['default'], '1')
         for required_output in ('brand-css', 'artifact-name', 'artifact-id', 'tar-sha256'):
             self.assertIn(required_output, action['outputs'])
         self.assertTrue((action_path.parent / '../../../brand/docs/brand.css').resolve().is_file())
