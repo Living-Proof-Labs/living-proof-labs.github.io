@@ -358,7 +358,8 @@ and requires the public `build.json` bytes to match the expected digest before
 reporting success. A stale public page fails even if the Pages API reports
 success. After an ambiguous creation failure, inspect the exact deployment
 identity and allow the backend to settle before rerunning; it does not
-automatically retry the POST. The opt-in path requires Python 3, GitHub.com,
+automatically retry the POST. A deployment already accepted by GitHub may
+change the public site even if later verification fails. The opt-in path requires Python 3, GitHub.com,
 the existing `actions: read`, `pages: write`, and `id-token: write`
 permissions, and the ordinary protected Pages environment and publication lock.
 It does not support private-preview mode or replace the existing retry transport.

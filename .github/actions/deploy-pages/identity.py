@@ -111,8 +111,16 @@ def deploy(env, *, api_request=json_request, get_evidence=request, sleep=time.sl
     if status is None:
         # One creation per invocation. If response is ambiguous, stop rather than
         # issue a second POST; a later retry checks this exact identity first.
-        oidc = api_request(env["ACTIONS_ID_TOKEN_REQUEST_URL"],
-                           token=env["ACTIONS_ID_TOKEN_REQUEST_TOKEN"])
+        oidc_url = env["ACTIONS_ID_TOKEN_REQUEST_URL"]
+        oidc_parts = urlsplit(oidc_url)
+        # Only the runner-provided GitHub Actions OIDC service may receive
+        # its request token; do not follow redirects or set a custom audience.
+        if (oidc_parts.scheme != "https" or not oidc_parts.hostname
+                or not oidc_parts.hostname.endswith(".actions.githubusercontent.com")
+                or oidc_parts.username or oidc_parts.password
+                or oidc_parts.port not in (None, 443) or oidc_parts.fragment):
+            raise DeploymentError("OIDC request URL is not a GitHub Actions service.")
+        oidc = api_request(oidc_url, token=env["ACTIONS_ID_TOKEN_REQUEST_TOKEN"])
         oidc_token = oidc.get("value")
         if not isinstance(oidc_token, str) or not oidc_token:
             raise DeploymentError("OIDC did not return a token.")
