@@ -344,3 +344,23 @@ The [portal rollout issue](https://github.com/Living-Proof-Labs/.github/issues/3
 owns historical domain evidence. Neither this build nor a rollback changes DNS,
 mail or the marketing site. The bounded navigation exception in AGENTS.md allows
 current rendered-manual links while shared guidance stays pinned to v6.0.0.
+
+### Experimental artifact-specific Pages deployment identity
+
+The default shared deploy action still uses pinned `actions/deploy-pages`.
+For a controlled pilot, supply both `artifact_id` from the **verified same-run
+upload** and `expected_build_sha256` from the assembled site's `build.json`.
+The opt-in path checks the artifact name, run and actual source SHA against
+GitHub metadata. Its Pages build identity depends on the immutable artifact ID
+and does not replace the source SHA or the runner OIDC token. It makes at most
+one creation request, looks up that stable identity before attempting creation,
+and requires the public `build.json` bytes to match the expected digest before
+reporting success. A stale public page fails even if the Pages API reports
+success. After an ambiguous creation failure, inspect the exact deployment
+identity and allow the backend to settle before rerunning; it does not
+automatically retry the POST. The opt-in path requires Python 3, GitHub.com,
+the existing `actions: read`, `pages: write`, and `id-token: write`
+permissions, and the ordinary protected Pages environment and publication lock.
+It does not support private-preview mode or replace the existing retry transport.
+It is not yet proven against hosted Pages; keep legacy consumers unchanged until
+a controlled same-source, two-artifact test passes.

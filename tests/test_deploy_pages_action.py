@@ -39,6 +39,8 @@ class DeployPagesActionTests(unittest.TestCase):
             "reporting_interval": "5000",
             "artifact_name": ATTEMPT_SCOPED_DEFAULT,
             "preview": "false",
+            "artifact_id": "",
+            "expected_build_sha256": "",
         }
         self.assertEqual(set(action["inputs"]), set(expected_inputs))
         for key, default_val in expected_inputs.items():
@@ -47,12 +49,14 @@ class DeployPagesActionTests(unittest.TestCase):
 
         self.assertEqual(
             action["outputs"]["page_url"]["value"],
-            "${{ steps.deploy_retry.outputs.page_url || steps.deploy.outputs.page_url }}",
+            "${{ steps.artifact_deploy.outputs.page_url || steps.deploy_retry.outputs.page_url || steps.deploy.outputs.page_url }}",
         )
 
         steps = action["runs"]["steps"]
-        self.assertEqual(len(steps), 3)
-        first, settle, retry = steps
+        self.assertEqual(len(steps), 4)
+        first, settle, retry, exact = steps
+        self.assertEqual(exact["if"], "inputs.artifact_id != ''")
+        self.assertEqual(first["if"], "inputs.artifact_id == ''")
 
         expected_with = {
             "token": "${{ inputs.token || github.token }}",
@@ -67,13 +71,13 @@ class DeployPagesActionTests(unittest.TestCase):
         self.assertIs(first["continue-on-error"], True)
         self.assertEqual(first["with"], expected_with)
 
-        self.assertEqual(settle["if"], "steps.deploy.outcome == 'failure'")
+        self.assertEqual(settle["if"], "inputs.artifact_id == '' && steps.deploy.outcome == 'failure'")
         self.assertEqual(settle["shell"], "bash")
         self.assertIn("::warning::", settle["run"])
         self.assertRegex(settle["run"], r"\bsleep 15\b")
 
         self.assertEqual(retry["id"], "deploy_retry")
-        self.assertEqual(retry["if"], "steps.deploy.outcome == 'failure'")
+        self.assertEqual(retry["if"], "inputs.artifact_id == '' && steps.deploy.outcome == 'failure'")
         self.assertNotIn("continue-on-error", retry, "the retry must fail the step")
         self.assertEqual(retry["uses"], DEPLOY_PAGES_PIN)
         self.assertEqual(retry["with"], first["with"], "the retry must use the same inputs")
@@ -437,7 +441,7 @@ class DeployPagesActionTests(unittest.TestCase):
                 "github": {"run_attempt": str(attempt)},
                 "inputs": {"artifact_name": passed_name},
             }
-            first, _, retry = deploy_action["runs"]["steps"]
+            first, _, retry, _ = deploy_action["runs"]["steps"]
             return True, [
                 eval_template(first["with"]["artifact_name"], ctx_action),
                 eval_template(retry["with"]["artifact_name"], ctx_action),

@@ -30,15 +30,24 @@ inputs:
     description: Is this attempting to deploy a pull request as a GitHub Pages preview site.
     required: false
     default: 'false'
+  artifact_id:
+    description: Optional exact verified same-run artifact ID; enables artifact-specific deployment identity.
+    required: false
+    default: ''
+  expected_build_sha256:
+    description: SHA-256 of build.json in the assembled Pages artifact; required with artifact_id.
+    required: false
+    default: ''
 outputs:
   page_url:
     description: URL to deployed GitHub Pages.
-    value: ${{ steps.deploy_retry.outputs.page_url || steps.deploy.outputs.page_url }}
+    value: ${{ steps.artifact_deploy.outputs.page_url || steps.deploy_retry.outputs.page_url || steps.deploy.outputs.page_url }}
 runs:
   using: composite
   steps:
     - name: Deploy to GitHub Pages
       id: deploy
+      if: inputs.artifact_id == ''
       continue-on-error: true
       uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
       with:
@@ -49,14 +58,14 @@ runs:
         artifact_name: ${{ inputs.artifact_name || format('github-pages-{0}', github.run_attempt) }}
         preview: ${{ inputs.preview }}
     - name: Let the artifact listing settle before one retry
-      if: steps.deploy.outcome == 'failure'
+      if: inputs.artifact_id == '' && steps.deploy.outcome == 'failure'
       shell: bash
       run: |
         echo '::warning::actions/deploy-pages failed; letting artifact listing settle before retrying once.'
         sleep 15
     - name: Retry the Pages deployment once
       id: deploy_retry
-      if: steps.deploy.outcome == 'failure'
+      if: inputs.artifact_id == '' && steps.deploy.outcome == 'failure'
       uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
       with:
         token: ${{ inputs.token || github.token }}
@@ -65,3 +74,16 @@ runs:
         reporting_interval: ${{ inputs.reporting_interval }}
         artifact_name: ${{ inputs.artifact_name || format('github-pages-{0}', github.run_attempt) }}
         preview: ${{ inputs.preview }}
+    - name: Deploy exact artifact with distinct identity
+      id: artifact_deploy
+      if: inputs.artifact_id != ''
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.token || github.token }}
+        ARTIFACT_ID: ${{ inputs.artifact_id }}
+        ARTIFACT_NAME: ${{ inputs.artifact_name || format('github-pages-{0}', github.run_attempt) }}
+        EXPECTED_BUILD_SHA256: ${{ inputs.expected_build_sha256 }}
+        TIMEOUT_MS: ${{ inputs.timeout }}
+        REPORTING_INTERVAL_MS: ${{ inputs.reporting_interval }}
+        PREVIEW: ${{ inputs.preview }}
+      run: python3 "${{ github.action_path }}/identity.py"
