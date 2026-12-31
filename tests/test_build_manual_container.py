@@ -89,6 +89,10 @@ class ContainerRunTests(unittest.TestCase):
         result = self.runner('run', 'task', 'manual:verify', MANUAL_VERSION='1.2.3', SOURCE_COMMIT='abc')
         self.assertEqual(result.returncode, 0, result.stderr)
         execute = [c for c in self.calls() if c[0] == 'exec']
+        safe = [c for c in execute if 'safe.directory' in c]
+        self.assertEqual(len(safe), 1)
+        self.assertEqual(safe[0][-1], str(self.workspace))
+        execute = [c for c in execute if 'safe.directory' not in c]
         self.assertEqual(len(execute), 1)
         self.assertEqual(execute[0][execute[0].index('--name') + 1] if '--name' in execute[0] else started[0][started[0].index('--name') + 1],
                          'livingproof-build-manual-42-1-publish')

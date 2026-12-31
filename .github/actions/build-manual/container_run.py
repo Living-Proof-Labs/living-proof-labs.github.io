@@ -100,6 +100,12 @@ def start() -> int:
     ]
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
     (state_dir() / 'mode').write_text('docker\n', encoding='utf-8')
+    # The container runs as root while the checkout belongs to the runner user,
+    # so Git would otherwise refuse the repository as dubiously owned.
+    subprocess.run(
+        ['docker', 'exec', name, 'git', 'config', '--global', '--add', 'safe.directory', workspace],
+        check=True,
+    )
     print(f'Started {name} from {IMAGE}')
     return 0
 
