@@ -63,6 +63,105 @@ RUNNER_METADATA_ENV = frozenset({
 
 ALLOWED_ENV_VARS = MANUAL_INPUT_ENV | RUNNER_METADATA_ENV
 
+# Variables callers may not pass through MANUAL_FORWARD_ENV because they control
+# action execution, host runtime credentials, shell/linker hooks, or container IPC.
+FORBIDDEN_FORWARD_ENV = frozenset({
+    'ACTION_PATH',
+    'ACTIONS_ID_TOKEN_REQUEST_TOKEN',
+    'ACTIONS_ID_TOKEN_REQUEST_URL',
+    'ACTIONS_RESULTS_URL',
+    'ACTIONS_RUNTIME_TOKEN',
+    'BASH_ENV',
+    'ENV',
+    'GITHUB_ENV',
+    'GITHUB_OUTPUT',
+    'GITHUB_PATH',
+    'GITHUB_STATE',
+    'GITHUB_STEP_SUMMARY',
+    'HOME',
+    'IFS',
+    'MANUAL_FORWARD_ENV',
+    'PATH',
+    'PROMPT_COMMAND',
+    'RUNNER_TEMP',
+})
+FORBIDDEN_FORWARD_PREFIXES = (
+    'DOCKER_',
+    'DYLD_',
+    'INPUT_',
+    'LD_',
+)
+
+# Executed inside the container (as root) after steps write to the bind-mounted
+# workspace. Skips host root and UID-mismatched mounts (such as rootless user
+# namespaces), walks iteratively with dir_fd + O_NOFOLLOW within a single
+# filesystem, and restores root-owned entries to the workspace directory owner.
+RECLAIM_OWNERSHIP_SCRIPT = """
+import errno, os, stat, sys
+workspace = sys.argv[1]
+host_uid = int(sys.argv[2])
+if host_uid == 0:
+    sys.exit(0)
+dir_flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+try:
+    top_fd = os.open(workspace, dir_flags)
+except OSError as exc:
+    if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+        sys.exit(0)
+    raise
+try:
+    root_st = os.fstat(top_fd)
+    if not stat.S_ISDIR(root_st.st_mode) or root_st.st_uid != host_uid:
+        sys.exit(0)
+    root_dev = root_st.st_dev
+    target_uid = root_st.st_uid
+    target_gid = root_st.st_gid
+    stack = [()]
+    while stack:
+        rel_parts = stack.pop()
+        cur_fd = os.dup(top_fd)
+        ok = True
+        try:
+            for part in rel_parts:
+                try:
+                    next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+                except OSError as exc:
+                    if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                        ok = False
+                        break
+                    raise
+                os.close(cur_fd)
+                cur_fd = next_fd
+                if os.fstat(cur_fd).st_dev != root_dev:
+                    ok = False
+                    break
+            if not ok:
+                continue
+            with os.scandir(cur_fd) as it:
+                entries = [entry.name for entry in it]
+            for name in entries:
+                try:
+                    st = os.stat(name, dir_fd=cur_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                is_dir = stat.S_ISDIR(st.st_mode)
+                # Only gate directories on st_dev: overlayfs can report a
+                # different st_dev for files/symlinks than their parent dir.
+                if is_dir and st.st_dev != root_dev:
+                    continue
+                if st.st_uid == 0:
+                    try:
+                        os.chown(name, target_uid, target_gid, dir_fd=cur_fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                if is_dir:
+                    stack.append(rel_parts + (name,))
+        finally:
+            os.close(cur_fd)
+finally:
+    os.close(top_fd)
+"""
+
 # Runtime environment retained only when already running inside a job container
 # without a reachable Docker daemon.
 JOB_CONTAINER_BASE_ENV = frozenset({
@@ -211,6 +310,24 @@ def inside_container() -> bool:
     return Path('/.dockerenv').exists() or Path('/run/.containerenv').exists()
 
 
+def parse_forward_env(raw: str) -> frozenset[str]:
+    if '\0' in raw:
+        raise ValueError('Unsupported NUL byte in forward-env')
+    if not raw.strip():
+        return frozenset()
+    names: set[str] = set()
+    for token in raw.split():
+        if not NAME_RE.match(token):
+            raise ValueError(
+                f'Invalid environment variable name in forward-env: {token!r} '
+                '(expected whitespace-separated names matching [A-Za-z_][A-Za-z0-9_]*)'
+            )
+        if token in FORBIDDEN_FORWARD_ENV or token.startswith(FORBIDDEN_FORWARD_PREFIXES):
+            raise ValueError(f'Refusing to forward reserved or unsafe environment variable: {token}')
+        names.add(token)
+    return frozenset(names)
+
+
 def filtered_env(allowlist: frozenset[str]) -> dict[str, str]:
     selected: dict[str, str] = {}
     for key in sorted(allowlist):
@@ -252,6 +369,22 @@ def browser_prelude() -> str:
 
 def remove_container(name: str) -> None:
     subprocess.run(['docker', 'rm', '-f', name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def reclaim_workspace_ownership(workspace: str, name: str) -> int:
+    host_uid = os.getuid()
+    if host_uid == 0:
+        return 0
+    proc = subprocess.run(
+        ['docker', 'exec', name, 'python3', '-c', RECLAIM_OWNERSHIP_SCRIPT, workspace, str(host_uid)],
+        check=False,
+    )
+    if proc.returncode != 0:
+        print(
+            f'Warning: failed to restore runner ownership for {workspace} (exit {proc.returncode}).',
+            file=sys.stderr,
+        )
+    return proc.returncode
 
 
 def start() -> int:
@@ -301,15 +434,17 @@ def run(command: list[str]) -> int:
         print('usage: container_run.py run <command...>', file=sys.stderr)
         return 2
     mode = read_mode()
+    extra_env = parse_forward_env(os.environ.get('MANUAL_FORWARD_ENV', ''))
     script = browser_prelude() + 'exec ' + shlex.join(command)
     if mode == 'job-container':
-        env = filtered_env(JOB_CONTAINER_BASE_ENV | ALLOWED_ENV_VARS)
+        env = filtered_env(JOB_CONTAINER_BASE_ENV | ALLOWED_ENV_VARS | extra_env)
         return subprocess.run(['bash', '-c', script], env=env).returncode
     if mode != 'docker':
         print('The browser-development container was not started.', file=sys.stderr)
         return 1
     workspace = os.environ['GITHUB_WORKSPACE']
-    env_vars = filtered_env(ALLOWED_ENV_VARS)
+    name = container_name()
+    env_vars = filtered_env(ALLOWED_ENV_VARS | extra_env)
     env_file = write_env_file(env_vars)
 
     def _cleanup_on_term(signum: int, _frame: object) -> None:
@@ -318,36 +453,57 @@ def run(command: list[str]) -> int:
         os.kill(os.getpid(), signum)
 
     previous_term = signal.signal(signal.SIGTERM, _cleanup_on_term)
+    proc = None
+    reclaim_rc = 0
     try:
-        return subprocess.run([
+        proc = subprocess.run([
             'docker', 'exec', '--env-file', str(env_file), '-w', workspace,
-            container_name(), 'bash', '-c', script,
-        ]).returncode
+            name, 'bash', '-c', script,
+        ])
     finally:
         signal.signal(signal.SIGTERM, previous_term)
         env_file.unlink(missing_ok=True)
+        reclaim_rc = reclaim_workspace_ownership(workspace, name)
+    if proc is not None and proc.returncode != 0:
+        return proc.returncode
+    return reclaim_rc
 
 
 def stop() -> int:
     try:
         mode = read_mode()
         if mode == 'docker':
-            remove_container(container_name())
+            name = container_name()
+            workspace = os.environ.get('GITHUB_WORKSPACE')
+            if workspace:
+                reclaim_workspace_ownership(workspace, name)
+            remove_container(name)
     finally:
         cleanup_state_dir()
     return 0
 
 
+def validate_env() -> int:
+    parse_forward_env(os.environ.get('MANUAL_FORWARD_ENV', ''))
+    return 0
+
+
 def main(argv: list[str]) -> int:
     if len(argv) < 2:
-        print('usage: container_run.py start|run|stop', file=sys.stderr)
+        print('usage: container_run.py start|run|stop|validate-env', file=sys.stderr)
         return 2
-    if argv[1] == 'start':
-        return start()
-    if argv[1] == 'run':
-        return run(argv[2:])
-    if argv[1] == 'stop':
-        return stop()
+    try:
+        if argv[1] == 'start':
+            return start()
+        if argv[1] == 'run':
+            return run(argv[2:])
+        if argv[1] == 'stop':
+            return stop()
+        if argv[1] == 'validate-env':
+            return validate_env()
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     print(f'unknown command {argv[1]}', file=sys.stderr)
     return 2
 

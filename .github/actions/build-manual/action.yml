@@ -54,6 +54,15 @@ inputs:
       MANUAL_STATIC_DIRS and copy into artifacts/manual/html/ when present.
     required: false
     default: 'docs/reports docs/static'
+  forward-env:
+    description: >-
+      Optional whitespace-separated environment variable names to forward from
+      the caller step environment into task manual:build and task manual:verify
+      (never into manual:setup, static asset copy, or container startup).
+      Empty by default so ambient tokens and secrets stay excluded unless
+      explicitly requested.
+    required: false
+    default: ''
 outputs:
   brand-css:
     description: Path to the staged shared brand.css stylesheet.
@@ -73,9 +82,11 @@ runs:
     - name: Validate build-manual inputs
       shell: bash
       env:
+        ACTION_PATH: ${{ github.action_path }}
         BUILD_MODE: ${{ inputs.mode }}
         MANUAL_VERSION: ${{ inputs.version }}
         RELEASE_TAG: ${{ inputs.release-tag }}
+        MANUAL_FORWARD_ENV: ${{ inputs.forward-env }}
       run: |
         set -euo pipefail
         case "${BUILD_MODE}" in
@@ -91,6 +102,7 @@ runs:
             exit 1
             ;;
         esac
+        python3 "${ACTION_PATH}/container_run.py" validate-env
     - name: Stage shared docs theme
       id: brand
       shell: bash
@@ -142,6 +154,7 @@ runs:
         SOURCE_COMMIT: ${{ inputs.source-commit }}
         MANUAL_STATIC_DIRS: ${{ steps.static-env.outputs.static_dirs }}
         MANUAL_BRAND_STAGED: ${{ steps.brand.outputs.brand_source }}
+        MANUAL_FORWARD_ENV: ${{ inputs.forward-env }}
       run: python3 "${ACTION_PATH}/container_run.py" run task manual:build
     - name: Copy static assets into built manual
       shell: bash
@@ -165,6 +178,7 @@ runs:
         MANUAL_VERSION: ${{ inputs.version }}
         SOURCE_COMMIT: ${{ inputs.source-commit }}
         MANUAL_BRAND_STAGED: ${{ steps.brand.outputs.brand_source }}
+        MANUAL_FORWARD_ENV: ${{ inputs.forward-env }}
       run: python3 "${ACTION_PATH}/container_run.py" run task manual:verify
     - name: Upload pull request manual preview
       if: ${{ !cancelled() && inputs.mode == 'preview' }}
