@@ -19,12 +19,22 @@ Search covers only the published root pages.
 publisher acquires those docs through the canonical GitHub API. The strict
 settings audit is not an input to this pin, and this lock does not publish an
 operational `.github` release. A later protected-main commit needs its own
-reviewed lock. To prepare a release-backed pin, run
-`python3 tools/docs_source.py vX.Y.Z`. Review its proposed lock and manifest
-together, refresh the reviewed test fixture, then run `task content`,
-`task content:pin` and `task verify` in a fresh checkout. The publisher verifies
+reviewed lock. To prepare or refresh a release-backed pin (updating both
+`content.lock.json` and `tests/fixtures/documentation-v1-manifest.json` while
+preserving Renovate field order), run
+`python3 tools/refresh_content_lock.py --target vX.Y.Z` (or
+`task content:refresh -- --from-lock` on a Renovate PR, or `--latest` for the
+newest immutable release), then run `task content`, `task content:pin` and
+`task verify` in a fresh checkout. If a release declares pages not yet in
+`APPROVED_PAGES` (`tools/docs_payload.py`), the tool leaves all files unchanged,
+prints the page metadata and hashes for review, and exits with status `2` so
+unreviewed pages remain rejected. `python3 tools/docs_source.py vX.Y.Z` remains
+available for printing raw candidate review material. The publisher verifies
 the immutable release and resolves its tag to the locked commit before rendering.
-Automatic refresh of the documentation manifest is tracked in #157.
+Renovate tracks `content.lock.json` in its own `documentation content` group
+(`automerge: false`) so routine internal updates keep automerging; refreshing
+`manifest_sha256` and the fixture still runs through this helper because
+Mend-hosted Renovate does not run repository-defined `postUpgradeTasks` (#274).
 Tag mode remains implemented for a lock that still names `repository`, `tag`,
 and `commit`; it is not a fallback when documentation checks fail.
 See [the docs-only source contract](docs/docs-only-support-draft.md).

@@ -121,6 +121,7 @@ jobs:
           PLAN_RUN_ATTEMPT: ${{ needs.version.outputs.run-attempt }}
         run: python3 tools/publisher_release_identity.py check-plan
       - name: Acquire and verify the reviewed content source
+        id: acquire-content
         env:
           # github.token with the workflow's existing contents: read. Named so
           # git and gh do not present it to a config-derived CONTENT_URL.
@@ -128,6 +129,11 @@ jobs:
         run: |
           python3 tools/fetch_content.py
           python3 tools/check_content_pin.py .content
+      - name: Explain content lock mismatch or unapproved pages
+        if: failure() && steps.acquire-content.outcome == 'failure'
+        env:
+          DOCS_SOURCE_TOKEN: ${{ github.token }}
+        run: python3 tools/refresh_content_lock.py --from-lock --check --append-summary --summary-md "$GITHUB_STEP_SUMMARY" || true
       - name: Install locked documentation environment
         run: |
           mkdir -p "$RUNNER_TEMP/docs-venv"

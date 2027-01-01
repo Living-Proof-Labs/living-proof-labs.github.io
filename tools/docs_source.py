@@ -16,9 +16,9 @@ import tempfile
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from docs_payload import (MODE, REPOSITORY, MAX_FILES, MAX_FILE_BYTES, MAX_PAYLOAD_BYTES, MAX_TEXT_BYTES,
-                          hex_digest, payload_manifest, read_json, require, safe_path,
-                          validate_lock, validate_site, verify_payload)
+from docs_payload import (APPROVED_PAGES, MODE, REPOSITORY, MAX_FILES, MAX_FILE_BYTES, MAX_PAYLOAD_BYTES,
+                          MAX_TEXT_BYTES, hex_digest, inspect_site, payload_manifest, read_json, require,
+                          safe_path, validate_lock, validate_markdown, validate_site, verify_payload)
 
 WORKFLOW = '.github/workflows/verify.yml'
 REQUIRED_JOBS = ('Repository directory tests', 'Organization docs preview (publisher build and checks)')
@@ -181,7 +181,7 @@ def source_evidence(commit, get=api):
     return evidence
 
 
-def fetch_blobs(commit, get=api):
+def _fetch_tree(commit, get=api):
     require(hex_digest(commit, 40), 'source commit must be a full lowercase SHA')
     tree = get(PREFIX + f'/git/trees/{commit}?recursive=1')
     require(tree.get('truncated') is False, 'truncated source tree')
@@ -191,23 +191,25 @@ def fetch_blobs(commit, get=api):
     require(len(index) == len(entries), 'duplicate source tree paths')
     require('docs/media' not in index or index['docs/media'].get('type') == 'tree',
             'media root must be a tree, not a link or submodule')
+    return index
 
-    def read(path):
-        entry = index.get(path, {})
-        require(entry.get('type') == 'blob' and entry.get('mode') == '100644'
-                and type(entry.get('size')) is int and 0 <= entry['size'] <= MAX_FILE_BYTES
-                and hex_digest(entry.get('sha'), 40), 'unsafe or missing source blob: ' + path)
-        blob = get(PREFIX + '/git/blobs/' + entry['sha'], limit=MAX_FILE_BYTES * 2)
-        require(blob.get('encoding') == 'base64' and blob.get('sha') == entry['sha'],
-                'invalid source blob encoding or identity')
-        data = base64.b64decode(''.join(blob['content'].split()), validate=True)
-        require(len(data) == entry['size'], 'source blob size mismatch')
-        git_hash = hashlib.sha1(b'blob ' + str(len(data)).encode() + b'\0' + data).hexdigest()
-        require(git_hash == entry['sha'], 'source blob object mismatch')
-        return ('100644', data)
 
-    site = read('docs/site.json')
-    sources = validate_site(read_json(site[1]))
+def _read_blob(index, path, get=api, *, max_bytes=MAX_FILE_BYTES):
+    entry = index.get(path, {})
+    require(entry.get('type') == 'blob' and entry.get('mode') == '100644'
+            and type(entry.get('size')) is int and 0 <= entry['size'] <= max_bytes
+            and hex_digest(entry.get('sha'), 40), 'unsafe or missing source blob: ' + path)
+    blob = get(PREFIX + '/git/blobs/' + entry['sha'], limit=max_bytes * 2)
+    require(blob.get('encoding') == 'base64' and blob.get('sha') == entry['sha'],
+            'invalid source blob encoding or identity')
+    data = base64.b64decode(''.join(blob['content'].split()), validate=True)
+    require(len(data) == entry['size'], 'source blob size mismatch')
+    git_hash = hashlib.sha1(b'blob ' + str(len(data)).encode() + b'\0' + data).hexdigest()
+    require(git_hash == entry['sha'], 'source blob object mismatch')
+    return ('100644', data), entry['sha']
+
+
+def _fetch_blobs_from_tree(index, site, sources, get=api):
     paths = sources | {'docs/site.json', 'docs/directory.json'}
     # Include every media entry; invalid modes/extensions must fail, not disappear.
     paths |= {path for path, entry in index.items()
@@ -218,17 +220,42 @@ def fetch_blobs(commit, get=api):
     blobs = {'docs/site.json': site}
     for path in sorted(paths - {'docs/site.json'}):
         require(safe_path(path), 'unsafe source path')
-        blobs[path] = read(path)
+        blobs[path], _ = _read_blob(index, path, get)
     return blobs
+
+
+def fetch_blobs(commit, get=api):
+    index = _fetch_tree(commit, get)
+    site, _ = _read_blob(index, 'docs/site.json', get)
+    sources = validate_site(read_json(site[1]))
+    return _fetch_blobs_from_tree(index, site, sources, get)
+
+
+def _validate_stable_release(release, expected_tag=None):
+    from check_content_pin import TAG_PATTERN
+    require(isinstance(release, dict), 'expected a published immutable source release')
+    tag = release.get('tag_name')
+    require(isinstance(tag, str) and TAG_PATTERN.fullmatch(tag), 'invalid stable source release tag')
+    if expected_tag is not None:
+        require(tag == expected_tag, 'invalid stable source release tag')
+    published_at = release.get('published_at')
+    require(release.get('immutable') is True
+            and release.get('draft') is False and release.get('prerelease') is False
+            and isinstance(published_at, str) and bool(published_at.strip()),
+            'expected a published immutable source release')
+    return tag
+
+
+def latest_release_tag(get=api):
+    release = get(PREFIX + '/releases/latest')
+    return _validate_stable_release(release)
 
 
 def release_commit(tag, get=api):
     from check_content_pin import TAG_PATTERN
     require(isinstance(tag, str) and TAG_PATTERN.fullmatch(tag), 'invalid stable source release tag')
     release = get(PREFIX + '/releases/tags/' + tag)
-    require(release.get('tag_name') == tag and release.get('immutable') is True
-            and release.get('draft') is False and release.get('prerelease') is False
-            and release.get('published_at'), 'expected a published immutable source release')
+    _validate_stable_release(release, expected_tag=tag)
     ref = get(PREFIX + '/git/ref/tags/' + tag)
     require(ref.get('ref') == 'refs/tags/' + tag, 'unexpected release ref')
     obj = ref['object']
@@ -315,6 +342,76 @@ def candidate(ref, get=api):
     if tag:
         lock['release_tag'] = tag
     return {'proposed_lock': lock, 'manifest': json.loads(manifest), 'evidence': evidence}
+
+
+def inspect_candidate(ref, get=api):
+    """Inspect a candidate release and report unapproved pages without accepting them."""
+    tag = None if hex_digest(ref, 40) else ref
+    commit = release_commit(tag, get) if tag else ref
+    evidence = source_evidence(commit, get)
+    checks = verify_evidence(commit, evidence)
+    index = _fetch_tree(commit, get)
+    site_blob, _ = _read_blob(index, 'docs/site.json', get)
+    site = read_json(site_blob[1])
+    declared_sources, unapproved = inspect_site(site)
+    removed_approved = sorted(APPROVED_PAGES - declared_sources)
+    if unapproved:
+        new_pages = []
+        total_bytes = 0
+        for page in unapproved:
+            entry = dict(page)
+            try:
+                meta = index.get(page['source'], {})
+                if type(meta.get('size')) is int and meta['size'] > MAX_TEXT_BYTES:
+                    raise ValueError('text input exceeds size limit')
+                if type(meta.get('size')) is int and total_bytes + meta['size'] > MAX_PAYLOAD_BYTES:
+                    raise ValueError('payload exceeds size limit')
+                (_, data), git_sha = _read_blob(index, page['source'], get, max_bytes=MAX_TEXT_BYTES)
+                total_bytes += len(data)
+                entry['size'] = len(data)
+                entry['git_sha'] = git_sha
+                entry['sha256'] = hashlib.sha256(data).hexdigest()
+                require(len(data) <= MAX_TEXT_BYTES, 'text input exceeds size limit')
+                require('\x00' not in data.decode('utf-8'), 'NUL in text input')
+                validate_markdown(data)
+            except (UnicodeDecodeError, ValueError) as error:
+                entry['validation_error'] = str(error)
+            new_pages.append(entry)
+        require(source_evidence(commit, get) == evidence, 'source evidence changed during acquisition')
+        return {
+            'status': 'review_required',
+            'repository': REPOSITORY,
+            'commit': commit,
+            'release_tag': tag,
+            'evidence': evidence,
+            'source_checks': checks,
+            'new_pages': new_pages,
+            'removed_approved_pages': removed_approved,
+            'proposed_approved_pages': sorted(
+                APPROVED_PAGES | {page['source'] for page in new_pages if not page.get('validation_error')}
+            ),
+        }
+    sources = validate_site(site)
+    blobs = _fetch_blobs_from_tree(index, site_blob, sources, get)
+    manifest = payload_manifest(commit, blobs)
+    require(source_evidence(commit, get) == evidence, 'source evidence changed during acquisition')
+    lock = {'mode': MODE, 'repository': REPOSITORY, 'commit': commit,
+            'manifest_sha256': hashlib.sha256(manifest).hexdigest()}
+    if tag:
+        lock['release_tag'] = tag
+    return {
+        'status': 'ready',
+        'repository': REPOSITORY,
+        'commit': commit,
+        'release_tag': tag,
+        'proposed_lock': lock,
+        'manifest': json.loads(manifest),
+        'manifest_bytes': manifest,
+        'evidence': evidence,
+        'source_checks': checks,
+        'new_pages': [],
+        'removed_approved_pages': removed_approved,
+    }
 
 
 if __name__ == '__main__':
