@@ -3906,6 +3906,97 @@ class PartialOverlayTests(unittest.TestCase):
         self.assertEqual(found[0]["id"], 900)
         self.assertEqual(found[2], good_zip)
 
+    def test_cancelled_partial_overlay_is_published_only_when_enabled(self) -> None:
+        lanes = [_make_lane(i) for i in range(59)] + [_make_lane(59, status="missing")]
+        good = _make_partial_overlay_zip(commit=self.SHA, lanes=lanes)
+        older = _make_partial_overlay_zip(run_id="899", commit=self.SHA, lanes=[_make_lane(0)])
+
+        def publish(
+            *,
+            enabled: bool,
+            artifacts_present: bool = True,
+            expired: bool = False,
+            archive: bytes = good,
+            conclusion: str = "cancelled",
+        ) -> tuple[bool, bool]:
+            run = self._run(conclusion=conclusion)
+            previous = self._run(id=899, conclusion="success")
+
+            def artifact(identifier: int, is_expired: bool = False) -> dict[str, object]:
+                return {
+                    "id": identifier,
+                    "name": "pr-preview-reports",
+                    "expired": is_expired,
+                    "archive_download_url": f"https://api.github.com/repos/x/y/artifacts/{identifier}/zip",
+                }
+
+            def get_json(url: str) -> object:
+                if "/workflows/scenarios.yml/runs?" in url:
+                    return {"workflow_runs": [run, previous]}
+                if "/runs/900/artifacts?" in url:
+                    return {"artifacts": [artifact(50, expired)] if artifacts_present else []}
+                if "/runs/899/artifacts?" in url:
+                    return {"artifacts": [artifact(49)]}
+                if "/pulls?state=open" in url:
+                    return []
+                raise AssertionError(url)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                main_dir = Path(tmp) / "main"
+                main_dir.mkdir()
+                (main_dir / "index.html").write_text("<h1>Manual</h1>", encoding="utf-8")
+                out = Path(tmp) / "site"
+                publish_pr_previews.assemble_site(
+                    self.REPO, "verify.yml", main_dir, out, get_json,
+                    lambda url: archive if url.endswith("/50/zip") else older,
+                    overlay_workflow="scenarios.yml", overlay_artifact="pr-preview-reports",
+                    overlay_subdir="scenarios", overlay_default_branch=True, default_branch="main",
+                    overlay_allow_partial=True,
+                    **({"overlay_allow_cancelled": True} if enabled else {}),
+                )
+                current = out / "scenarios" / "900-1" / "lanes.json"
+                if current.is_file():
+                    disk = json.loads(current.read_text())
+                    self.assertEqual(len(disk), 60)
+                    self.assertEqual(disk[-1]["status"], "missing")
+                    self.assertEqual(disk[-1]["verdict"], "")
+                published = (current.is_file(), (out / "scenarios" / "899-1").is_dir())
+
+                pr_overlay = publish_pr_previews.find_overlay_artifact_url(
+                    get_json, self.REPO, "scenarios.yml", "pr-preview-reports", self.SHA,
+                    get_bytes=lambda url: archive if url.endswith("/50/zip") else older,
+                    allow_partial=True,
+                    **({"allow_cancelled": True} if enabled else {}),
+                )
+                self.assertEqual(
+                    pr_overlay.endswith("/50/zip") if pr_overlay else False,
+                    published[0],
+                )
+                return published
+
+        self.assertEqual(publish(enabled=True), (True, False))
+        self.assertEqual(publish(enabled=False), (False, True))
+        self.assertEqual(publish(enabled=True, artifacts_present=False), (False, True))
+        self.assertEqual(publish(enabled=True, expired=True), (False, True))
+        with mock.patch("sys.stderr", new=io.StringIO()):
+            self.assertEqual(publish(enabled=True, archive=b"not a zip"), (False, True))
+        self.assertEqual(publish(enabled=True, conclusion="timed_out"), (False, True))
+        self.assertEqual(publish(enabled=True, conclusion="failure"), (True, False))
+        for bad in (
+            {"status": "in_progress"},
+            {"path": ".github/workflows/other.yml"},
+            {"head_repository": {"full_name": "other/repo"}},
+            {"head_branch": "other"},
+            {"event": "pull_request"},
+        ):
+            with self.subTest(bad=bad):
+                self.assertFalse(
+                    publish_pr_previews.is_trusted_default_branch_overlay_run(
+                        self._run(conclusion="cancelled", **bad), self.REPO, "main",
+                        allow_partial=True, allow_cancelled=True, workflow="scenarios.yml",
+                    )
+                )
+
     def test_action_forwards_overlay_allow_partial_and_rejects_invalid_value(self) -> None:
         action_path = (
             Path(__file__).resolve().parent.parent
@@ -3952,6 +4043,20 @@ class PartialOverlayTests(unittest.TestCase):
             proc = subprocess.run(["bash", "-c", script], env=base_env, capture_output=True, text=True, check=False)
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             self.assertIn("--overlay-allow-partial", json.loads(args_file.read_text(encoding="utf-8")))
+            for value in ("true", "false", "maybe"):
+                with self.subTest(overlay_allow_cancelled=value):
+                    proc_cancelled = subprocess.run(
+                        ["bash", "-c", script],
+                        env={**base_env, "OVERLAY_ALLOW_CANCELLED": value},
+                        capture_output=True, text=True, check=False,
+                    )
+                    if value == "maybe":
+                        self.assertNotEqual(proc_cancelled.returncode, 0)
+                        self.assertIn("Invalid overlay-allow-cancelled", proc_cancelled.stderr)
+                    else:
+                        self.assertEqual(proc_cancelled.returncode, 0, msg=proc_cancelled.stderr)
+                        forwarded = json.loads(args_file.read_text(encoding="utf-8"))
+                        self.assertEqual("--overlay-allow-cancelled" in forwarded, value == "true")
 
             bad_env = {**base_env, "OVERLAY_ALLOW_PARTIAL": "maybe"}
             proc_bad = subprocess.run(["bash", "-c", script], env=bad_env, capture_output=True, text=True, check=False)

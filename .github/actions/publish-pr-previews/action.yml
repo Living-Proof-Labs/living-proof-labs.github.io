@@ -72,6 +72,14 @@ inputs:
       enable for workflows that emit runs.json and lanes.json.
     required: false
     default: 'false'
+  overlay-allow-cancelled:
+    description: >-
+      When 'true', also accept completed same-repo workflow_dispatch overlay
+      runs whose conclusion is 'cancelled' and that have an unexpired overlay
+      artifact. Requires overlay-allow-partial to be 'true' and applies the
+      same partial-overlay validation.
+    required: false
+    default: 'false'
   size-guard-reporter-version:
     description: >-
       Exact livingproof-reporter version that enforces the size limit on the
@@ -179,6 +187,7 @@ runs:
         OVERLAY_DEFAULT_BRANCH: ${{ inputs.overlay-default-branch }}
         OVERLAY_MISSING_MESSAGE: ${{ inputs.overlay-missing-message }}
         OVERLAY_ALLOW_PARTIAL: ${{ inputs.overlay-allow-partial }}
+        OVERLAY_ALLOW_CANCELLED: ${{ inputs.overlay-allow-cancelled }}
         TARGET_REPO: ${{ github.repository }}
         DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         RELEASE_WORKFLOW: ${{ inputs.release-workflow }}
@@ -234,6 +243,20 @@ runs:
             ;;
           *)
             echo "Invalid overlay-allow-partial value: '${OVERLAY_ALLOW_PARTIAL}' (expected 'true' or 'false')" >&2
+            exit 1
+            ;;
+        esac
+        case "${OVERLAY_ALLOW_CANCELLED:-false}" in
+          false)
+            ;;
+          true)
+            if [[ "$overlay_allow_partial" != "true" || -z "${overlay_workflow//[[:space:]]/}" ]]; then
+              echo "overlay-allow-cancelled requires overlay-workflow and overlay-allow-partial" >&2
+              exit 1
+            fi
+            ;;
+          *)
+            echo "Invalid overlay-allow-cancelled value: '$OVERLAY_ALLOW_CANCELLED' (expected 'true' or 'false')" >&2
             exit 1
             ;;
         esac
@@ -428,6 +451,7 @@ runs:
         OVERLAY_DEFAULT_BRANCH: ${{ inputs.overlay-default-branch }}
         OVERLAY_MISSING_MESSAGE: ${{ inputs.overlay-missing-message }}
         OVERLAY_ALLOW_PARTIAL: ${{ inputs.overlay-allow-partial }}
+        OVERLAY_ALLOW_CANCELLED: ${{ inputs.overlay-allow-cancelled }}
         TARGET_REPO: ${{ github.repository }}
         DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         SIZE_GUARD_REPORTER_VERSION: ${{ inputs.size-guard-reporter-version }}
@@ -459,6 +483,20 @@ runs:
           echo "overlay-allow-partial must be 'true' or 'false': $overlay_allow_partial" >&2
           exit 1
         fi
+        case "${OVERLAY_ALLOW_CANCELLED:-false}" in
+          false)
+            ;;
+          true)
+            if [[ "$overlay_allow_partial" != "true" || -z "${overlay_workflow//[[:space:]]/}" ]]; then
+              echo "overlay-allow-cancelled requires overlay-workflow and overlay-allow-partial" >&2
+              exit 1
+            fi
+            ;;
+          *)
+            echo "Invalid overlay-allow-cancelled value: '$OVERLAY_ALLOW_CANCELLED' (expected 'true' or 'false')" >&2
+            exit 1
+            ;;
+        esac
         assemble_args=(
           "--repo=${TARGET_REPO}"
           "--workflow=${PREVIEW_WORKFLOW}"
@@ -480,6 +518,9 @@ runs:
         fi
         if [[ "$overlay_allow_partial" == "true" ]]; then
           assemble_args+=(--overlay-allow-partial)
+        fi
+        if [[ "${OVERLAY_ALLOW_CANCELLED:-false}" == "true" ]]; then
+          assemble_args+=(--overlay-allow-cancelled)
         fi
         if [[ -n "$overlay_missing_message" ]]; then
           assemble_args+=(
