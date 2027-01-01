@@ -229,5 +229,29 @@ class DocumentationPayload(unittest.TestCase):
                     payload_manifest(COMMIT, blobs)
 
 
+class ExternalStaticHostingPayload(unittest.TestCase):
+    def declared(self, source):
+        site, blobs = fixture()
+        site['pages'].append({'source': source, 'path': 'external-static-hosting.md',
+                              'title': 'External static hosting', 'license': 'Apache-2.0'})
+        blobs['docs/site.json'] = ('100644', json.dumps(site).encode())
+        blobs[source] = ('100644', b'# External static hosting')
+        return blobs
+
+    def test_external_static_hosting_guide_is_accepted(self):
+        blobs = self.declared('docs/external-static-hosting.md')
+        manifest = json.loads(verify_payload(pin(blobs), blobs))
+        self.assertIn('docs/external-static-hosting.md', [entry['path'] for entry in manifest['files']])
+        changed = copy.deepcopy(blobs)
+        changed['docs/external-static-hosting.md'] = ('100644', b'# Changed guide')
+        with self.assertRaisesRegex(ValueError, 'digest mismatch'):
+            verify_payload(pin(blobs), changed)
+
+    def test_unapproved_guide_is_rejected(self):
+        blobs = self.declared('docs/unapproved-hosting.md')
+        with self.assertRaisesRegex(ValueError, 'unapproved Markdown input'):
+            payload_manifest(COMMIT, blobs)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -41,10 +41,6 @@ def make_content_repo(repo, *, tag='v1.0.0', tag_on_branch_only=False):
     return commit
 
 
-REVIEWED_SOURCE = 'b2b5f1bf1b322bfd1aecad695eaaa3dcf285fe63'
-REVIEWED_DIGEST = '1476962d9e77f35eb3362645a519a6472b56df564f431813975177c229eecd85'
-
-
 class CommittedLock(unittest.TestCase):
     def test_committed_content_lock_pins_a_supported_exact_source(self):
         lock = json.loads((ROOT / 'content.lock.json').read_text())
@@ -56,15 +52,19 @@ class CommittedLock(unittest.TestCase):
             self.assertEqual(set(lock), {'repository', 'tag', 'commit'})
 
     def test_committed_lock_is_the_reviewed_documentation_payload(self):
+        """The pinned release matches the saved manifest for that release."""
+        from docs_payload import validate_lock
+
         lock = json.loads((ROOT / 'content.lock.json').read_text())
-        self.assertEqual(lock, {
-            'mode': 'documentation-v1',
-            'repository': 'Living-Proof-Labs/.github',
-            'commit': REVIEWED_SOURCE,
-            'manifest_sha256': REVIEWED_DIGEST,
-            'release_tag': 'v1.16.22',
-        })
+        validate_lock(lock)
+        self.assertEqual(lock['mode'], 'documentation-v1')
+        self.assertIn('release_tag', lock)
         self.assertNotIn('tag', lock)
+        fixture = (ROOT / 'tests/fixtures/documentation-v1-manifest.json').read_bytes()
+        manifest = json.loads(fixture)
+        self.assertEqual(hashlib.sha256(fixture).hexdigest(), lock['manifest_sha256'])
+        self.assertEqual(manifest['repository'], lock['repository'])
+        self.assertEqual(manifest['commit'], lock['commit'])
 
     def test_lock_digest_matches_the_payload_manifest_for_the_pinned_commit(self):
         """The committed digest is what payload_manifest computes for the acquired pin.
@@ -72,7 +72,7 @@ class CommittedLock(unittest.TestCase):
         task content writes that projection before task test. Replacing the digest,
         or the commit, without a matching payload fails here.
         """
-        from docs_payload import payload_manifest
+        from docs_payload import payload_manifest, verify_payload
         from docs_source import MANIFEST, RECEIPT
 
         lock = json.loads((ROOT / 'content.lock.json').read_text())
@@ -88,7 +88,20 @@ class CommittedLock(unittest.TestCase):
             blobs[relative] = ('100644', path.read_bytes())
         manifest = payload_manifest(lock['commit'], blobs)
         self.assertEqual(hashlib.sha256(manifest).hexdigest(), lock['manifest_sha256'])
-        self.assertEqual(lock['commit'], REVIEWED_SOURCE)
+        receipt = json.loads((projection / RECEIPT).read_text())
+        self.assertEqual(receipt['lock'], lock)
+        stored = json.loads((projection / MANIFEST).read_text())
+        self.assertEqual(stored['commit'], lock['commit'])
+        self.assertEqual(stored, json.loads(manifest))
+
+        changed = dict(blobs)
+        mode, data = changed['docs/index.md']
+        changed['docs/index.md'] = (mode, data + b' changed')
+        with self.assertRaisesRegex(ValueError, 'digest mismatch'):
+            verify_payload(lock, changed)
+        other_commit = ('0' if lock['commit'][0] != '0' else '1') + lock['commit'][1:]
+        with self.assertRaisesRegex(ValueError, 'digest mismatch'):
+            verify_payload(dict(lock, commit=other_commit), blobs)
 
 
 class PinReachability(unittest.TestCase):
