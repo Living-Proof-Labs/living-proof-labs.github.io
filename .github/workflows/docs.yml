@@ -177,7 +177,7 @@ jobs:
         run: |
           set -euo pipefail
           state_dir="${RUNNER_TEMP}/livingproof-build-manual"
-          trap 'python3 .github/actions/build-manual/container_run.py stop' EXIT
+          trap 'python3 .github/actions/build-manual/container_run.py stop' EXIT INT TERM
           python3 .github/actions/build-manual/container_run.py start
           test "$(stat -c '%a' "${state_dir}")" = "700"
           test "$(stat -c '%a' "${state_dir}/mode")" = "600"
@@ -189,12 +189,19 @@ jobs:
           assert os.environ.get("GITHUB_RUN_ID")
           for key in ("SYNTHETIC_SECRET_SENTINEL", "GH_TOKEN", "GITHUB_TOKEN", "ACTIONS_RUNTIME_TOKEN", "RUNNER_TEMP"):
               assert key not in os.environ, f"unexpected env leaked: {key}"
+          for sentinel in (
+              "synthetic-not-a-real-secret-value",
+              "synthetic-gh-token-placeholder",
+              "synthetic-github-token-placeholder",
+              "synthetic-runtime-token-placeholder",
+          ):
+              assert sentinel not in os.environ.values(), "unexpected sentinel value leaked"
           assert not pathlib.Path(sys.argv[1]).exists(), "state directory must not be mounted in container"
           print("build-manual container boundary smoke check passed.")
           ' "${state_dir}"
           test -z "$(find "${state_dir}" -maxdepth 1 -name 'step*.env')"
           python3 .github/actions/build-manual/container_run.py stop
-          trap - EXIT
+          trap - EXIT INT TERM
           test ! -e "${state_dir}"
       - name: Build and verify candidate without network access
         run: |

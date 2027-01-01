@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 ACTION_YML = ROOT / '.github/actions/build-manual/action.yml'
@@ -116,8 +117,9 @@ class ContainerRunTests(unittest.TestCase):
         self.assertIn(load_runner().IMAGE, started[0])
         self.assertIn('@sha256:', load_runner().IMAGE)
         mounts = [started[0][i + 1] for i, a in enumerate(started[0]) if a == '-v']
-        self.assertIn(f'{self.workspace}:{self.workspace}', mounts)
-        self.assertFalse(any(str(self.state_dir) in mount for mount in mounts))
+        action_root = self.action.resolve().parents[2]
+        self.assertEqual(mounts, [f'{self.workspace}:{self.workspace}', f'{action_root}:{action_root}:ro'])
+        self.assertFalse(any(str(self.runner_temp) in mount for mount in mounts))
 
         result = self.runner(
             'run', 'task', 'manual:verify',
@@ -142,6 +144,7 @@ class ContainerRunTests(unittest.TestCase):
 
         env_text = entry['env_text']
         env_map = dict(line.split('=', 1) for line in env_text.splitlines() if line)
+        self.assertLessEqual(set(env_map), load_runner().ALLOWED_ENV_VARS)
         self.assertEqual(env_map['MANUAL_VERSION'], '1.2.3')
         self.assertEqual(env_map['SOURCE_COMMIT'], 'abc')
         self.assertEqual(env_map['MANUAL_STATIC_DIRS'], '["docs/reports"]')
@@ -158,6 +161,7 @@ class ContainerRunTests(unittest.TestCase):
             self.assertNotIn(forbidden, env_map)
         for sentinel in self.synthetic_secrets().values():
             self.assertNotIn(sentinel, env_text)
+            self.assertNotIn(sentinel, env_map.values())
 
         self.assertFalse(Path(entry['env_file']).exists())
         self.assertEqual(list(self.state_dir.glob('step*.env')), [])
@@ -212,14 +216,51 @@ class ContainerRunTests(unittest.TestCase):
 
     def test_control_character_in_allowlisted_env_is_rejected(self):
         self.assertEqual(self.runner('start').returncode, 0)
-        result = self.runner(
-            'run', 'task', 'manual:build',
-            MANUAL_VERSION='1.2.3\nINJECTED=1',
-            SOURCE_COMMIT='abc',
-        )
-        self.assertNotEqual(result.returncode, 0)
+        for bad_value in ('1.2.3\nINJECTED=1', '1.2.3\rINJECTED=1'):
+            with self.subTest(bad_value=bad_value):
+                result = self.runner(
+                    'run', 'task', 'manual:build',
+                    MANUAL_VERSION=bad_value,
+                    SOURCE_COMMIT='abc',
+                )
+                self.assertNotEqual(result.returncode, 0)
+        runner = load_runner()
+        with mock.patch.dict(os.environ, {'MANUAL_VERSION': '1.2.3'}, clear=False):
+            self.assertEqual(runner.filtered_env(frozenset({'MANUAL_VERSION'})), {'MANUAL_VERSION': '1.2.3'})
+        with mock.patch.object(os, 'environ', {'MANUAL_VERSION': '1.2.3\x00INJECTED'}):
+            with self.assertRaises(ValueError):
+                runner.filtered_env(frozenset({'MANUAL_VERSION'}))
         self.assertFalse([c for c in self.calls() if c[:1] == ['exec'] and 'safe.directory' not in c])
         self.assertEqual(list(self.state_dir.glob('step*.env')), [])
+
+    def test_write_env_file_cleans_up_on_write_error(self):
+        runner = load_runner()
+        with mock.patch.dict(os.environ, {'RUNNER_TEMP': str(self.runner_temp)}, clear=False):
+            real_fdopen = os.fdopen
+
+            class FailingHandle:
+                def __init__(self, real):
+                    self._real = real
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, exc_type, exc, tb):
+                    return self._real.__exit__(exc_type, exc, tb)
+
+                def fileno(self):
+                    return self._real.fileno()
+
+                def write(self, _data):
+                    raise OSError('disk full')
+
+            def failing_fdopen(fd, *args, **kwargs):
+                return FailingHandle(real_fdopen(fd, *args, **kwargs))
+
+            with mock.patch('os.fdopen', side_effect=failing_fdopen):
+                with self.assertRaises(OSError):
+                    runner.write_env_file({'MANUAL_VERSION': '1.2.3'})
+            self.assertEqual(list(self.state_dir.glob('step*.env')), [])
 
     def test_job_container_mode_filters_unrelated_secrets_and_cleans_state(self):
         self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -233,24 +274,43 @@ class ContainerRunTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         env_map = json.loads(result.stdout)
+        runner = load_runner()
+        self.assertLessEqual(set(env_map), runner.JOB_CONTAINER_BASE_ENV | runner.ALLOWED_ENV_VARS)
         self.assertEqual(env_map['MANUAL_VERSION'], '1.2.3')
         self.assertEqual(env_map['SOURCE_COMMIT'], 'abc')
         self.assertEqual(env_map['GITHUB_RUN_ID'], '42')
+        self.assertNotIn('RUNNER_TEMP', env_map)
         self.assertIn('PATH', env_map)
-        for key in self.synthetic_secrets():
+        for key, sentinel in self.synthetic_secrets().items():
             self.assertNotIn(key, env_map)
+            self.assertNotIn(sentinel, env_map.values())
         self.assertEqual(self.runner('stop').returncode, 0)
         self.assertFalse(self.state_dir.exists())
 
-    def test_state_dir_rejects_symlink(self):
+    def test_state_dir_and_mode_reject_symlinks(self):
         target = Path(self.tmp.name) / 'other-dir'
         target.mkdir()
         sentinel_file = target / 'keep.txt'
         sentinel_file.write_text('untouched', encoding='utf-8')
+        target_mode = target / 'mode'
+        target_mode.write_text('docker\n', encoding='utf-8')
         self.state_dir.symlink_to(target)
-        res = self.runner('start')
-        self.assertNotEqual(res.returncode, 0)
+
+        res_start = self.runner('start')
+        self.assertNotEqual(res_start.returncode, 0)
+        res_run = self.runner('run', 'task', 'manual:verify')
+        self.assertNotEqual(res_run.returncode, 0)
+        res_stop = self.runner('stop')
+        self.assertNotEqual(res_stop.returncode, 0)
+        self.assertFalse(self.state_dir.is_symlink())
         self.assertEqual(sentinel_file.read_text(encoding='utf-8'), 'untouched')
+        self.assertFalse([c for c in self.calls() if c[:2] == ['rm', '-f']])
+
+        self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (self.state_dir / 'mode').symlink_to(target_mode)
+        res_mode = self.runner('run', 'task', 'manual:verify')
+        self.assertNotEqual(res_mode.returncode, 0)
+        self.assertEqual(target_mode.read_text(encoding='utf-8'), 'docker\n')
 
     def test_run_before_start_fails(self):
         result = self.runner('run', 'task', 'manual:setup')

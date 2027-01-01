@@ -8,10 +8,12 @@ container lets `manual:setup` install tools that later steps reuse, including
 system-wide installs. When the job already runs inside a container and no Docker
 daemon is reachable, the command runs in that container instead.
 """
+import errno
 import os
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -91,6 +93,28 @@ JOB_CONTAINER_BASE_ENV = frozenset({
 })
 
 
+def open_private_dir(path: Path) -> int:
+    flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        dir_fd = os.open(path, flags)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise RuntimeError(f'Refusing unsafe state directory: {path}') from exc
+        raise
+    try:
+        st = os.fstat(dir_fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise RuntimeError(f'State path is not a directory: {path}')
+        if st.st_uid != os.getuid():
+            raise RuntimeError(f'State directory is not owned by current user: {path}')
+    except BaseException:
+        os.close(dir_fd)
+        raise
+    return dir_fd
+
+
 def state_dir(create: bool = True) -> Path:
     runner_temp = os.environ.get('RUNNER_TEMP')
     if runner_temp:
@@ -102,12 +126,11 @@ def state_dir(create: bool = True) -> Path:
     if path.is_symlink():
         raise RuntimeError(f'Refusing symlinked state directory: {path}')
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    st = os.lstat(path)
-    if not stat.S_ISDIR(st.st_mode):
-        raise RuntimeError(f'State path is not a directory: {path}')
-    if st.st_uid != os.getuid():
-        raise RuntimeError(f'State directory is not owned by current user: {path}')
-    os.chmod(path, 0o700)
+    dir_fd = open_private_dir(path)
+    try:
+        os.fchmod(dir_fd, 0o700)
+    finally:
+        os.close(dir_fd)
     return path
 
 
@@ -117,11 +140,9 @@ def cleanup_state_dir() -> None:
         st = os.lstat(path)
     except FileNotFoundError:
         return
-    if stat.S_ISLNK(st.st_mode):
-        path.unlink(missing_ok=True)
-    elif stat.S_ISDIR(st.st_mode):
-        if st.st_uid != os.getuid():
-            raise RuntimeError(f'State directory is not owned by current user: {path}')
+    if st.st_uid != os.getuid():
+        raise RuntimeError(f'State directory is not owned by current user: {path}')
+    if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
         shutil.rmtree(path)
     else:
         path.unlink(missing_ok=True)
@@ -129,25 +150,43 @@ def cleanup_state_dir() -> None:
 
 def write_private_file(path: Path, content: str) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0)
-    fd = os.open(path, flags, 0o600)
+    dir_fd = open_private_dir(path.parent)
     try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-            os.fchmod(handle.fileno(), 0o600)
-            handle.write(content)
-    except BaseException:
-        path.unlink(missing_ok=True)
-        raise
+        fd = os.open(path.name, flags, 0o600, dir_fd=dir_fd)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+                os.fchmod(handle.fileno(), 0o600)
+                handle.write(content)
+        except BaseException:
+            os.unlink(path.name, dir_fd=dir_fd)
+            raise
+    finally:
+        os.close(dir_fd)
 
 
 def read_mode() -> str:
-    mode_file = state_dir(create=False) / 'mode'
+    sdir = state_dir(create=False)
     try:
-        st = os.lstat(mode_file)
+        dir_fd = open_private_dir(sdir)
     except FileNotFoundError:
         return ''
-    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
-        raise RuntimeError(f'Invalid mode file: {mode_file}')
-    return mode_file.read_text(encoding='utf-8').strip()
+    try:
+        flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+        try:
+            fd = os.open('mode', flags, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return ''
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise RuntimeError(f'Refusing symlinked mode file: {sdir / "mode"}') from exc
+            raise
+        with os.fdopen(fd, 'r', encoding='utf-8') as handle:
+            st = os.fstat(handle.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+                raise RuntimeError(f'Invalid mode file: {sdir / "mode"}')
+            return handle.read().strip()
+    finally:
+        os.close(dir_fd)
 
 
 def container_name() -> str:
@@ -272,12 +311,20 @@ def run(command: list[str]) -> int:
     workspace = os.environ['GITHUB_WORKSPACE']
     env_vars = filtered_env(ALLOWED_ENV_VARS)
     env_file = write_env_file(env_vars)
+
+    def _cleanup_on_term(signum: int, _frame: object) -> None:
+        env_file.unlink(missing_ok=True)
+        signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+
+    previous_term = signal.signal(signal.SIGTERM, _cleanup_on_term)
     try:
         return subprocess.run([
             'docker', 'exec', '--env-file', str(env_file), '-w', workspace,
             container_name(), 'bash', '-c', script,
         ]).returncode
     finally:
+        signal.signal(signal.SIGTERM, previous_term)
         env_file.unlink(missing_ok=True)
 
 
