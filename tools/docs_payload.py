@@ -16,7 +16,7 @@ LOCK_KEYS = {'mode', 'repository', 'commit', 'manifest_sha256'}
 APPROVED_PAGES = {
     'docs/index.md', 'docs/quickstart.md', 'docs/reading-reports.md',
     'docs/vision.md', 'docs/architecture/verification-architecture.md',
-    'docs/contribute.md', 'docs/GITHUB-APPS.md',
+    'docs/contribute.md', 'docs/GITHUB-APPS.md', 'docs/external-static-hosting.md',
 }
 MEDIA_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.webp', '.mp4', '.webm', '.vtt', '.txt'}
 MAX_FILES = 256
