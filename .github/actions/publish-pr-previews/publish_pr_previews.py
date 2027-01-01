@@ -485,6 +485,7 @@ def is_trusted_overlay_run(
     head_sha: str,
     *,
     allow_partial: bool = False,
+    allow_cancelled: bool = False,
     workflow: str = "",
 ) -> bool:
     """An overlay run counts only if it was a trusted same-repo dispatch or PR run of this head."""
@@ -494,7 +495,14 @@ def is_trusted_overlay_run(
     if allow_partial:
         return (
             run.get("status") == "completed"
-            and run.get("conclusion") in ("success", "failure")
+            and (
+                run.get("conclusion") in ("success", "failure")
+                or (
+                    allow_cancelled
+                    and run.get("conclusion") == "cancelled"
+                    and run.get("event") == "workflow_dispatch"
+                )
+            )
             and _has_matching_workflow_and_repo(run, repo, workflow)
         )
     return run.get("conclusion") == "success"
@@ -506,6 +514,7 @@ def is_trusted_default_branch_overlay_run(
     branch: str,
     *,
     allow_partial: bool = False,
+    allow_cancelled: bool = False,
     workflow: str = "",
 ) -> bool:
     """A default-branch overlay run counts only for a trusted same-repo workflow_dispatch on branch."""
@@ -521,7 +530,14 @@ def is_trusted_default_branch_overlay_run(
     if allow_partial:
         return (
             run.get("status") == "completed"
-            and run.get("conclusion") in ("success", "failure")
+            and (
+                run.get("conclusion") in ("success", "failure")
+                or (
+                    allow_cancelled
+                    and run.get("conclusion") == "cancelled"
+                    and run.get("event") == "workflow_dispatch"
+                )
+            )
             and _has_matching_workflow_and_repo(run, repo, workflow)
         )
     return run.get("conclusion") == "success"
@@ -798,6 +814,7 @@ def validate_partial_overlay_zip(
     run: dict[str, Any],
     stage_parent: Path | None = None,
     get_json: GetJson | None = None,
+    allow_cancelled: bool = False,
 ) -> None:
     """Verify every dispatch against workflow identity and complete lane accounting."""
     run_id = _parse_positive_int(run.get("id"), field_name="run.id")
@@ -841,7 +858,8 @@ def validate_partial_overlay_zip(
                     or prior.get("head_branch") != run.get("head_branch")
                     or prior.get("path") != run.get("path")
                     or not is_trusted_overlay_run(
-                        prior, repo, head_sha, allow_partial=True, workflow=str(run.get("path") or "")
+                        prior, repo, head_sha, allow_partial=True, workflow=str(run.get("path") or ""),
+                        allow_cancelled=allow_cancelled
                     )
                 ):
                     raise ValueError(f"Unverified historical overlay dispatch {dirname}")
@@ -866,6 +884,7 @@ def _find_overlay_artifact_in_runs(
     *,
     get_bytes: GetBytes | None = None,
     validate_partial: bool = False,
+    allow_cancelled: bool = False,
     stage_parent: Path | None = None,
 ) -> tuple[dict[str, Any], str, bytes | None] | None:
     encoded_artifact = urllib.parse.quote(artifact_name, safe="")
@@ -911,7 +930,8 @@ def _find_overlay_artifact_in_runs(
                         try:
                             zip_bytes = get_bytes(cleaned_url)
                             validate_partial_overlay_zip(
-                                zip_bytes, run=run, stage_parent=stage_parent, get_json=get_json
+                                zip_bytes, run=run, stage_parent=stage_parent, get_json=get_json,
+                                allow_cancelled=allow_cancelled
                             )
                         except (
                             urllib.error.URLError,
@@ -965,6 +985,7 @@ def _find_overlay_artifact_with_bytes(
     *,
     get_bytes: GetBytes | None = None,
     allow_partial: bool = False,
+    allow_cancelled: bool = False,
     stage_parent: Path | None = None,
 ) -> tuple[dict[str, Any], str, bytes | None] | None:
     encoded_workflow = urllib.parse.quote(workflow, safe="")
@@ -978,7 +999,7 @@ def _find_overlay_artifact_with_bytes(
         run
         for run in runs
         if is_trusted_overlay_run(
-            run, repo, head_sha, allow_partial=allow_partial, workflow=workflow
+            run, repo, head_sha, allow_partial=allow_partial, workflow=workflow, allow_cancelled=allow_cancelled
         )
     ]
     return _find_overlay_artifact_in_runs(
@@ -988,7 +1009,7 @@ def _find_overlay_artifact_with_bytes(
         candidates,
         get_bytes=get_bytes,
         validate_partial=allow_partial,
-        stage_parent=stage_parent,
+        stage_parent=stage_parent, allow_cancelled=allow_cancelled,
     )
 
 
@@ -1001,6 +1022,7 @@ def find_overlay_artifact_url(
     *,
     get_bytes: GetBytes | None = None,
     allow_partial: bool = False,
+    allow_cancelled: bool = False,
 ) -> str | None:
     """Return the archive URL of the newest valid overlay artifact for exactly head_sha."""
     found = _find_overlay_artifact_with_bytes(
@@ -1010,7 +1032,7 @@ def find_overlay_artifact_url(
         artifact_name,
         head_sha,
         get_bytes=get_bytes,
-        allow_partial=allow_partial,
+        allow_partial=allow_partial, allow_cancelled=allow_cancelled,
     )
     return found[1] if found is not None else None
 
@@ -1024,6 +1046,7 @@ def _find_default_branch_overlay_run_and_url(
     *,
     get_bytes: GetBytes | None = None,
     allow_partial: bool = False,
+    allow_cancelled: bool = False,
     stage_parent: Path | None = None,
 ) -> tuple[dict[str, Any], str, bytes | None] | None:
     """Scan default-branch workflow_dispatch runs newest-page-first and stop at the first valid artifact.
@@ -1045,7 +1068,7 @@ def _find_default_branch_overlay_run_and_url(
             run
             for run in batch
             if is_trusted_default_branch_overlay_run(
-                run, repo, branch, allow_partial=allow_partial, workflow=workflow
+                run, repo, branch, allow_partial=allow_partial, workflow=workflow, allow_cancelled=allow_cancelled
             )
         ]
         found = _find_overlay_artifact_in_runs(
@@ -1055,7 +1078,7 @@ def _find_default_branch_overlay_run_and_url(
             candidates,
             get_bytes=get_bytes,
             validate_partial=allow_partial,
-            stage_parent=stage_parent,
+            stage_parent=stage_parent, allow_cancelled=allow_cancelled,
         )
         if found is not None:
             return found
@@ -1078,6 +1101,7 @@ def find_default_branch_overlay_artifact_url(
     *,
     get_bytes: GetBytes | None = None,
     allow_partial: bool = False,
+    allow_cancelled: bool = False,
 ) -> str | None:
     """Return the archive URL of the newest valid workflow_dispatch overlay artifact on branch."""
     found = _find_default_branch_overlay_run_and_url(
@@ -1087,7 +1111,7 @@ def find_default_branch_overlay_artifact_url(
         artifact_name,
         branch,
         get_bytes=get_bytes,
-        allow_partial=allow_partial,
+        allow_partial=allow_partial, allow_cancelled=allow_cancelled,
     )
     return found[1] if found is not None else None
 
@@ -1272,6 +1296,7 @@ def assemble_site(
     default_branch: str = "",
     overlay_missing_message: str = "",
     overlay_allow_partial: bool = False,
+    overlay_allow_cancelled: bool = False,
 ) -> list[dict[str, Any]]:
     """Copy main_dir unchanged into output_dir and add eligible previews under pr/<number>/."""
     check_main_dir(main_dir)
@@ -1284,6 +1309,8 @@ def assemble_site(
         raise ValueError("--overlay-missing-message requires --overlay-workflow")
     if overlay_allow_partial and not overlay_wf:
         raise ValueError("--overlay-allow-partial requires --overlay-workflow")
+    if overlay_allow_cancelled and not (overlay_wf and overlay_allow_partial):
+        raise ValueError("--overlay-allow-cancelled requires --overlay-workflow and --overlay-allow-partial")
     if overlay_wf:
         validated_overlay_artifact = validate_overlay_artifact(overlay_artifact)
         validated_overlay_subdir = validate_overlay_subdir(overlay_subdir)
@@ -1346,7 +1373,7 @@ def assemble_site(
                     head_sha,
                     get_bytes=get_bytes,
                     allow_partial=overlay_allow_partial,
-                    stage_parent=overlay_stage_parent,
+                    stage_parent=overlay_stage_parent, allow_cancelled=overlay_allow_cancelled,
                 )
                 if found_pr_overlay is None:
                     qualifier = "completed" if overlay_allow_partial else "successful"
@@ -1421,7 +1448,7 @@ def assemble_site(
                     validated_default_branch,
                     get_bytes=get_bytes,
                     allow_partial=overlay_allow_partial,
-                    stage_parent=overlay_stage_parent,
+                    stage_parent=overlay_stage_parent, allow_cancelled=overlay_allow_cancelled,
                 )
                 if found is None:
                     qualifier = "completed" if overlay_allow_partial else "successful"
@@ -1774,6 +1801,15 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     assemble.add_argument(
+        "--overlay-allow-cancelled",
+        action="store_true",
+        help=(
+            "With --overlay-allow-partial, also accept completed same-repository workflow_dispatch "
+            "runs whose conclusion is 'cancelled', subject to the same partial-overlay validation"
+        ),
+    )
+
+    assemble.add_argument(
         "--size-guard-reporter-version",
         default="",
         help="Exact livingproof-reporter version to use to enforce the combined site size limit",
@@ -1884,6 +1920,7 @@ def main(argv: list[str] | None = None) -> int:
             default_branch=args.default_branch,
             overlay_missing_message=args.overlay_missing_message,
             overlay_allow_partial=args.overlay_allow_partial,
+            **({"overlay_allow_cancelled": True} if args.overlay_allow_cancelled else {}),
         )
         if reporter is not None:
             overlay = args.overlay_subdir if args.overlay_workflow else ""
