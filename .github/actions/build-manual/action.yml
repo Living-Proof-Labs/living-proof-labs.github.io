@@ -129,6 +129,7 @@ runs:
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
+        MANUAL_FORWARD_ENV: ''
       run: python3 "${ACTION_PATH}/container_run.py" run task manual:setup
     - name: Resolve static asset passthrough
       id: static-env
@@ -163,6 +164,7 @@ runs:
         INPUT_STATIC_DIRS: ${{ inputs.static-dirs }}
         INPUT_STATIC_DIR: ${{ inputs.static-dir }}
         INPUT_STATIC_DESTINATION: ${{ inputs.static-destination }}
+        MANUAL_FORWARD_ENV: ''
       run: |
         set -euo pipefail
         python3 "${ACTION_PATH}/container_run.py" run python3 "${ACTION_PATH}/static_passthrough.py" copy \

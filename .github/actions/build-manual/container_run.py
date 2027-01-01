@@ -25,7 +25,7 @@ IMAGE = (
     '@sha256:0eac858b6dc0cfeb6217e2337e079aa5dfd0d0e285c55e566a3c46cf87acecbc'
 )
 STATE_DIR = 'livingproof-build-manual'
-NAME_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
+NAME_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*\Z')
 
 # Explicit manual inputs and shared contract variables forwarded into steps.
 MANUAL_INPUT_ENV = frozenset({
@@ -67,25 +67,33 @@ ALLOWED_ENV_VARS = MANUAL_INPUT_ENV | RUNNER_METADATA_ENV
 # action execution, host runtime credentials, shell/linker hooks, or container IPC.
 FORBIDDEN_FORWARD_ENV = frozenset({
     'ACTION_PATH',
-    'ACTIONS_ID_TOKEN_REQUEST_TOKEN',
-    'ACTIONS_ID_TOKEN_REQUEST_URL',
-    'ACTIONS_RESULTS_URL',
-    'ACTIONS_RUNTIME_TOKEN',
+    'BASHOPTS',
     'BASH_ENV',
+    'CDPATH',
     'ENV',
+    'GITHUB_ACTION_PATH',
     'GITHUB_ENV',
     'GITHUB_OUTPUT',
     'GITHUB_PATH',
     'GITHUB_STATE',
     'GITHUB_STEP_SUMMARY',
+    'GLOBIGNORE',
     'HOME',
     'IFS',
     'MANUAL_FORWARD_ENV',
+    'NODE_OPTIONS',
     'PATH',
     'PROMPT_COMMAND',
+    'PS4',
+    'PYTHONHOME',
+    'PYTHONPATH',
+    'PYTHONSTARTUP',
     'RUNNER_TEMP',
+    'SHELLOPTS',
+    'SSH_AUTH_SOCK',
 })
 FORBIDDEN_FORWARD_PREFIXES = (
+    'ACTIONS_',
     'DOCKER_',
     'DYLD_',
     'INPUT_',
@@ -319,7 +327,7 @@ def parse_forward_env(raw: str) -> frozenset[str]:
     for token in raw.split():
         if not NAME_RE.match(token):
             raise ValueError(
-                f'Invalid environment variable name in forward-env: {token!r} '
+                'Invalid environment variable name in forward-env '
                 '(expected whitespace-separated names matching [A-Za-z_][A-Za-z0-9_]*)'
             )
         if token in FORBIDDEN_FORWARD_ENV or token.startswith(FORBIDDEN_FORWARD_PREFIXES):

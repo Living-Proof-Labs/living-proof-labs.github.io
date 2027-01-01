@@ -34,7 +34,7 @@ if args[:2] == ['run', '-d'] and os.environ.get('FAKE_DOCKER_RUN_FAIL'):
     sys.exit(125)
 if args[:1] == ['exec'] and 'safe.directory' in args and os.environ.get('FAKE_DOCKER_SAFE_DIR_FAIL'):
     sys.exit(128)
-if args[:1] == ['exec'] and '--env-file' not in args and 'safe.directory' not in args and os.environ.get('FAKE_DOCKER_RECLAIM_FAIL'):
+if args[:1] == ['exec'] and args[2:4] == ['python3', '-c'] and len(args) > 4 and 'os.chown' in args[4] and os.environ.get('FAKE_DOCKER_RECLAIM_FAIL'):
     sys.exit(int(os.environ['FAKE_DOCKER_RECLAIM_FAIL']))
 if args[:1] == ['exec'] and '--env-file' in args and os.environ.get('FAKE_DOCKER_EXEC_FAIL'):
     sys.exit(int(os.environ['FAKE_DOCKER_EXEC_FAIL']))
@@ -49,7 +49,7 @@ def load_runner():
 
 
 def is_reclaim_call(args):
-    return args[:1] == ['exec'] and '--env-file' not in args and 'safe.directory' not in args
+    return args[:1] == ['exec'] and args[2:4] == ['python3', '-c'] and len(args) > 4 and 'os.chown' in args[4]
 
 
 class ContainerRunTests(unittest.TestCase):
@@ -249,10 +249,18 @@ class ContainerRunTests(unittest.TestCase):
             'INPUT_MODE',
             'ACTIONS_RUNTIME_TOKEN',
             'ACTIONS_ID_TOKEN_REQUEST_TOKEN',
+            'ACTIONS_CACHE_URL',
+            'GITHUB_ACTION_PATH',
             'GITHUB_OUTPUT',
             'GITHUB_ENV',
             'RUNNER_TEMP',
             'MANUAL_FORWARD_ENV',
+            'SHELLOPTS',
+            'BASHOPTS',
+            'NODE_OPTIONS',
+            'PYTHONPATH',
+            'PYTHONSTARTUP',
+            'SSH_AUTH_SOCK',
         )
         for spec in bad_specs:
             with self.subTest(spec=spec):
@@ -260,9 +268,14 @@ class ContainerRunTests(unittest.TestCase):
                 self.assertEqual(val_res.returncode, 2, spec)
                 run_res = self.runner('run', 'task', 'manual:build', MANUAL_FORWARD_ENV=spec)
                 self.assertEqual(run_res.returncode, 2, spec)
+        secret_like = 'not-a-valid-name-secret-value'
+        leak_res = self.runner('validate-env', MANUAL_FORWARD_ENV=secret_like)
+        self.assertEqual(leak_res.returncode, 2)
+        self.assertNotIn(secret_like, leak_res.stderr)
         runner = load_runner()
         with self.assertRaises(ValueError):
             runner.parse_forward_env('GH_TOKEN\x00QUALIFICATION_HISTORY')
+        self.assertIsNone(runner.NAME_RE.match('VALID_NAME\n'))
         self.assertEqual(runner.parse_forward_env(''), frozenset())
         self.assertEqual(runner.parse_forward_env('   \n\t '), frozenset())
         self.assertEqual(
@@ -317,6 +330,8 @@ class ContainerRunTests(unittest.TestCase):
         nested.mkdir(parents=True)
         owned_file = nested / 'index.html'
         owned_file.write_text('ok', encoding='utf-8')
+        overlay_file = nested / 'overlay.html'
+        overlay_file.write_text('overlay', encoding='utf-8')
         outside_dir = Path(self.tmp.name) / 'outside'
         outside_dir.mkdir()
         outside_file = outside_dir / 'keep.txt'
@@ -334,10 +349,15 @@ class ContainerRunTests(unittest.TestCase):
         root_ino = ws_stat.st_ino
         mount_dir_ino = os.lstat(mount_dir).st_ino
         mount_child_ino = os.lstat(mount_child).st_ino
+        overlay_file_ino = os.lstat(overlay_file).st_ino
+        outside_file_ino = os.lstat(outside_file).st_ino
+        dir_link_ino = os.lstat(dir_link).st_ino
         root_owned_inos = {
             os.lstat(nested).st_ino,
             os.lstat(owned_file).st_ino,
+            overlay_file_ino,
             os.lstat(link).st_ino,
+            dir_link_ino,
         }
         chowned = []
         real_stat = os.stat
@@ -350,12 +370,20 @@ class ContainerRunTests(unittest.TestCase):
                     st.st_mode, st.st_ino, st.st_dev + 99, st.st_nlink,
                     0, 0, st.st_size, st.st_atime, st.st_mtime, st.st_ctime,
                 ))
-            if st.st_ino in root_owned_inos:
+            if st.st_ino == overlay_file_ino:
+                return os.stat_result((
+                    st.st_mode, st.st_ino, st.st_dev + 1, st.st_nlink,
+                    0, 0, st.st_size, st.st_atime, st.st_mtime, st.st_ctime,
+                ))
+            if st.st_ino in root_owned_inos or st.st_ino == outside_file_ino:
                 return os.stat_result((
                     st.st_mode, st.st_ino, st.st_dev, st.st_nlink,
                     0, 0, st.st_size, st.st_atime, st.st_mtime, st.st_ctime,
                 ))
-            return st
+            return os.stat_result((
+                st.st_mode, st.st_ino, st.st_dev, st.st_nlink,
+                1001, 127, st.st_size, st.st_atime, st.st_mtime, st.st_ctime,
+            ))
 
         def fake_fstat(fd):
             st = real_fstat(fd)
@@ -380,22 +408,24 @@ class ContainerRunTests(unittest.TestCase):
         chowned_inos = {ino for _p, _u, _g, ino in chowned}
         self.assertEqual(chowned_inos, root_owned_inos)
         self.assertTrue(all((u, g) == (1001, 127) for _p, u, g, _ino in chowned))
-        self.assertNotIn(os.lstat(outside_file).st_ino, chowned_inos)
+        self.assertNotIn(outside_file_ino, chowned_inos)
         self.assertNotIn(mount_dir_ino, chowned_inos)
         self.assertNotIn(mount_child_ino, chowned_inos)
 
-        # UID mismatch (for example rootless user namespace mapping host uid to 0) performs no chown.
-        chowned.clear()
-        with (
-            mock.patch.object(sys, 'argv', ['-c', str(self.workspace), '2002']),
-            mock.patch('os.stat', side_effect=fake_stat),
-            mock.patch('os.fstat', side_effect=fake_fstat),
-            mock.patch('os.chown', side_effect=fake_chown),
-            self.assertRaises(SystemExit) as cm,
-        ):
-            exec(compile(runner.RECLAIM_OWNERSHIP_SCRIPT, 'reclaim.py', 'exec'), {})
-        self.assertEqual(cm.exception.code, 0)
-        self.assertEqual(chowned, [])
+        # host_uid == 0 and UID mismatch (e.g., rootless userns mapping host uid to 0) perform no chown.
+        for bad_uid in ('0', '2002'):
+            with self.subTest(bad_uid=bad_uid):
+                chowned.clear()
+                with (
+                    mock.patch.object(sys, 'argv', ['-c', str(self.workspace), bad_uid]),
+                    mock.patch('os.stat', side_effect=fake_stat),
+                    mock.patch('os.fstat', side_effect=fake_fstat),
+                    mock.patch('os.chown', side_effect=fake_chown),
+                    self.assertRaises(SystemExit) as cm,
+                ):
+                    exec(compile(runner.RECLAIM_OWNERSHIP_SCRIPT, 'reclaim.py', 'exec'), {})
+                self.assertEqual(cm.exception.code, 0)
+                self.assertEqual(chowned, [])
 
     def test_run_cleans_up_temp_env_file_when_docker_exec_fails(self):
         self.assertEqual(self.runner('start').returncode, 0)
@@ -571,6 +601,11 @@ class ContainerRunTests(unittest.TestCase):
         self.assertIn('if: ${{ always() }}', text)
         self.assertIn('container_run.py" stop', text)
         self.assertEqual(text.count('MANUAL_FORWARD_ENV: ${{ inputs.forward-env }}'), 3)
+        self.assertEqual(text.count("MANUAL_FORWARD_ENV: ''"), 2)
+        setup_block = text.split('- name: Install manual tools', 1)[1].split('- name: ', 1)[0]
+        copy_block = text.split('- name: Copy static assets into built manual', 1)[1].split('- name: ', 1)[0]
+        self.assertIn("MANUAL_FORWARD_ENV: ''", setup_block)
+        self.assertIn("MANUAL_FORWARD_ENV: ''", copy_block)
         self.assertNotIn('GH_TOKEN', text)
         self.assertNotIn('GITHUB_TOKEN', text)
 
