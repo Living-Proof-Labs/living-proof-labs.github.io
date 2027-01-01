@@ -12,8 +12,10 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 IMAGE = (
@@ -21,15 +23,131 @@ IMAGE = (
     '@sha256:0eac858b6dc0cfeb6217e2337e079aa5dfd0d0e285c55e566a3c46cf87acecbc'
 )
 STATE_DIR = 'livingproof-build-manual'
-HOST_ONLY = {'PATH', 'HOME', 'HOSTNAME', 'PWD', 'OLDPWD', 'SHELL', 'USER', 'LOGNAME'}
 NAME_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
 
+# Explicit manual inputs and shared contract variables forwarded into steps.
+MANUAL_INPUT_ENV = frozenset({
+    'DOCS_BRAND_CSS',
+    'MANUAL_BRAND_PATH',
+    'MANUAL_BRAND_SHA256',
+    'MANUAL_BRAND_STAGED',
+    'MANUAL_BROWSER_PATH',
+    'MANUAL_STATIC_DIRS',
+    'MANUAL_VERSION',
+    'SOURCE_COMMIT',
+    'SOURCE_DIRTY',
+})
 
-def state_dir() -> Path:
-    base = os.environ.get('RUNNER_TEMP') or '/tmp'
-    path = Path(base) / STATE_DIR
-    path.mkdir(parents=True, exist_ok=True)
+# Non-secret GitHub Actions metadata used for build provenance and tool output.
+RUNNER_METADATA_ENV = frozenset({
+    'CI',
+    'GITHUB_ACTIONS',
+    'GITHUB_EVENT_NAME',
+    'GITHUB_JOB',
+    'GITHUB_REF',
+    'GITHUB_REF_NAME',
+    'GITHUB_REF_TYPE',
+    'GITHUB_REPOSITORY',
+    'GITHUB_REPOSITORY_OWNER',
+    'GITHUB_RUN_ATTEMPT',
+    'GITHUB_RUN_ID',
+    'GITHUB_RUN_NUMBER',
+    'GITHUB_SHA',
+    'GITHUB_WORKFLOW',
+    'GITHUB_WORKSPACE',
+    'RUNNER_ARCH',
+    'RUNNER_OS',
+})
+
+ALLOWED_ENV_VARS = MANUAL_INPUT_ENV | RUNNER_METADATA_ENV
+
+# Runtime environment retained only when already running inside a job container
+# without a reachable Docker daemon.
+JOB_CONTAINER_BASE_ENV = frozenset({
+    'CURL_CA_BUNDLE',
+    'HOME',
+    'HOSTNAME',
+    'LANG',
+    'LC_ALL',
+    'LC_CTYPE',
+    'LOGNAME',
+    'PATH',
+    'PLAYWRIGHT_BROWSERS_PATH',
+    'PWD',
+    'REQUESTS_CA_BUNDLE',
+    'SHELL',
+    'SSL_CERT_DIR',
+    'SSL_CERT_FILE',
+    'TERM',
+    'TMPDIR',
+    'TZ',
+    'USER',
+    'UV_CACHE_DIR',
+    'UV_LINK_MODE',
+    'UV_PROJECT_ENVIRONMENT',
+    'XDG_CACHE_HOME',
+    'XDG_CONFIG_HOME',
+    'XDG_DATA_HOME',
+})
+
+
+def state_dir(create: bool = True) -> Path:
+    runner_temp = os.environ.get('RUNNER_TEMP')
+    if runner_temp:
+        path = Path(runner_temp) / STATE_DIR
+    else:
+        path = Path('/tmp') / f'{STATE_DIR}-{os.getuid()}'
+    if not create:
+        return path
+    if path.is_symlink():
+        raise RuntimeError(f'Refusing symlinked state directory: {path}')
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode):
+        raise RuntimeError(f'State path is not a directory: {path}')
+    if st.st_uid != os.getuid():
+        raise RuntimeError(f'State directory is not owned by current user: {path}')
+    os.chmod(path, 0o700)
     return path
+
+
+def cleanup_state_dir() -> None:
+    path = state_dir(create=False)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        path.unlink(missing_ok=True)
+    elif stat.S_ISDIR(st.st_mode):
+        if st.st_uid != os.getuid():
+            raise RuntimeError(f'State directory is not owned by current user: {path}')
+        shutil.rmtree(path)
+    else:
+        path.unlink(missing_ok=True)
+
+
+def write_private_file(path: Path, content: str) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(content)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+
+def read_mode() -> str:
+    mode_file = state_dir(create=False) / 'mode'
+    try:
+        st = os.lstat(mode_file)
+    except FileNotFoundError:
+        return ''
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+        raise RuntimeError(f'Invalid mode file: {mode_file}')
+    return mode_file.read_text(encoding='utf-8').strip()
 
 
 def container_name() -> str:
@@ -54,14 +172,30 @@ def inside_container() -> bool:
     return Path('/.dockerenv').exists() or Path('/run/.containerenv').exists()
 
 
-def write_env_file() -> Path:
-    path = state_dir() / 'step.env'
-    lines = []
-    for key, value in sorted(os.environ.items()):
-        if key in HOST_ONLY or not NAME_RE.match(key) or '\n' in value:
+def filtered_env(allowlist: frozenset[str]) -> dict[str, str]:
+    selected: dict[str, str] = {}
+    for key in sorted(allowlist):
+        value = os.environ.get(key)
+        if value is None or not NAME_RE.match(key):
             continue
-        lines.append(f'{key}={value}')
-    path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        if '\n' in value or '\r' in value or '\0' in value:
+            raise ValueError(f'Unsupported control character in environment variable {key}')
+        selected[key] = value
+    return selected
+
+
+def write_env_file(env_vars: dict[str, str]) -> Path:
+    sdir = state_dir(create=True)
+    fd, raw_path = tempfile.mkstemp(prefix='step-', suffix='.env', dir=sdir)
+    path = Path(raw_path)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            lines = [f'{key}={value}' for key, value in sorted(env_vars.items())]
+            handle.write('\n'.join(lines) + ('\n' if lines else ''))
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
     return path
 
 
@@ -77,35 +211,48 @@ def browser_prelude() -> str:
     )
 
 
+def remove_container(name: str) -> None:
+    subprocess.run(['docker', 'rm', '-f', name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def start() -> int:
     if not docker_available():
         if inside_container():
             print('Docker is unavailable inside this container job; manual steps run in the job container.')
-            (state_dir() / 'mode').write_text('job-container\n', encoding='utf-8')
+            write_private_file(state_dir(create=True) / 'mode', 'job-container\n')
             return 0
         print('Docker is required to run the manual build in the browser-development container.', file=sys.stderr)
         return 1
     workspace = os.environ['GITHUB_WORKSPACE']
+    workspace_resolved = Path(workspace).resolve()
     action_root = Path(os.environ['ACTION_PATH']).resolve().parents[2]
     name = container_name()
-    subprocess.run(['docker', 'rm', '-f', name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    remove_container(name)
+    sdir = state_dir(create=True)
     cmd = [
         'docker', 'run', '-d', '--name', name,
         '-v', f'{workspace}:{workspace}',
-        '-v', f'{action_root}:{action_root}:ro',
-        '-v', f'{state_dir()}:{state_dir()}',
+    ]
+    if action_root != workspace_resolved:
+        cmd.extend(['-v', f'{action_root}:{action_root}:ro'])
+    cmd.extend([
         '-w', workspace,
         '-e', 'HOME=/tmp',
         IMAGE, 'sleep', 'infinity',
-    ]
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
-    (state_dir() / 'mode').write_text('docker\n', encoding='utf-8')
-    # The container runs as root while the checkout belongs to the runner user,
-    # so Git would otherwise refuse the repository as dubiously owned.
-    subprocess.run(
-        ['docker', 'exec', name, 'git', 'config', '--global', '--add', 'safe.directory', workspace],
-        check=True,
-    )
+    ])
+    try:
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
+        write_private_file(sdir / 'mode', 'docker\n')
+        # The container runs as root while the checkout belongs to the runner user,
+        # so Git would otherwise refuse the repository as dubiously owned.
+        subprocess.run(
+            ['docker', 'exec', name, 'git', 'config', '--global', '--add', 'safe.directory', workspace],
+            check=True,
+        )
+    except BaseException:
+        remove_container(name)
+        cleanup_state_dir()
+        raise
     print(f'Started {name} from {IMAGE}')
     return 0
 
@@ -114,26 +261,33 @@ def run(command: list[str]) -> int:
     if not command:
         print('usage: container_run.py run <command...>', file=sys.stderr)
         return 2
-    mode_file = state_dir() / 'mode'
-    mode = mode_file.read_text(encoding='utf-8').strip() if mode_file.exists() else ''
+    mode = read_mode()
     script = browser_prelude() + 'exec ' + shlex.join(command)
     if mode == 'job-container':
-        return subprocess.run(['bash', '-c', script]).returncode
+        env = filtered_env(JOB_CONTAINER_BASE_ENV | ALLOWED_ENV_VARS)
+        return subprocess.run(['bash', '-c', script], env=env).returncode
     if mode != 'docker':
         print('The browser-development container was not started.', file=sys.stderr)
         return 1
-    env_file = write_env_file()
-    return subprocess.run([
-        'docker', 'exec', '--env-file', str(env_file), '-w', os.environ['GITHUB_WORKSPACE'],
-        container_name(), 'bash', '-c', script,
-    ]).returncode
+    workspace = os.environ['GITHUB_WORKSPACE']
+    env_vars = filtered_env(ALLOWED_ENV_VARS)
+    env_file = write_env_file(env_vars)
+    try:
+        return subprocess.run([
+            'docker', 'exec', '--env-file', str(env_file), '-w', workspace,
+            container_name(), 'bash', '-c', script,
+        ]).returncode
+    finally:
+        env_file.unlink(missing_ok=True)
 
 
 def stop() -> int:
-    mode_file = state_dir() / 'mode'
-    mode = mode_file.read_text(encoding='utf-8').strip() if mode_file.exists() else ''
-    if mode == 'docker':
-        subprocess.run(['docker', 'rm', '-f', container_name()], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        mode = read_mode()
+        if mode == 'docker':
+            remove_container(container_name())
+    finally:
+        cleanup_state_dir()
     return 0
 
 

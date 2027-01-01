@@ -164,6 +164,38 @@ jobs:
             -w /workspace \
             ghcr.io/living-proof-labs/browser-development:1.0.3@sha256:0eac858b6dc0cfeb6217e2337e079aa5dfd0d0e285c55e566a3c46cf87acecbc \
             sh -ec 'zensical build --clean -f mkdocs.yml && python check.py'
+      - name: Verify build-manual container boundary with synthetic sentinels
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        env:
+          ACTION_PATH: ${{ github.workspace }}/.github/actions/build-manual
+          MANUAL_VERSION: 0.0.0-smoke
+          SOURCE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+          SYNTHETIC_SECRET_SENTINEL: synthetic-not-a-real-secret-value
+          GH_TOKEN: synthetic-gh-token-placeholder
+          GITHUB_TOKEN: synthetic-github-token-placeholder
+          ACTIONS_RUNTIME_TOKEN: synthetic-runtime-token-placeholder
+        run: |
+          set -euo pipefail
+          state_dir="${RUNNER_TEMP}/livingproof-build-manual"
+          trap 'python3 .github/actions/build-manual/container_run.py stop' EXIT
+          python3 .github/actions/build-manual/container_run.py start
+          test "$(stat -c '%a' "${state_dir}")" = "700"
+          test "$(stat -c '%a' "${state_dir}/mode")" = "600"
+          python3 .github/actions/build-manual/container_run.py run python3 -c '
+          import os, pathlib, subprocess, sys
+          head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          assert os.environ["MANUAL_VERSION"] == "0.0.0-smoke"
+          assert os.environ["SOURCE_COMMIT"] == head
+          assert os.environ.get("GITHUB_RUN_ID")
+          for key in ("SYNTHETIC_SECRET_SENTINEL", "GH_TOKEN", "GITHUB_TOKEN", "ACTIONS_RUNTIME_TOKEN", "RUNNER_TEMP"):
+              assert key not in os.environ, f"unexpected env leaked: {key}"
+          assert not pathlib.Path(sys.argv[1]).exists(), "state directory must not be mounted in container"
+          print("build-manual container boundary smoke check passed.")
+          ' "${state_dir}"
+          test -z "$(find "${state_dir}" -maxdepth 1 -name 'step*.env')"
+          python3 .github/actions/build-manual/container_run.py stop
+          trap - EXIT
+          test ! -e "${state_dir}"
       - name: Build and verify candidate without network access
         run: |
           docker run --rm --network none --user "$(id -u):$(id -g)" \
