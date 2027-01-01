@@ -76,7 +76,7 @@ def text(value):
             and all(ord(char) >= 32 for char in value))
 
 
-def validate_site(site):
+def _validate_site(site, *, enforce_approved):
     require(isinstance(site, dict), 'site declaration must be an object')
     require({'schema_version', 'pages', 'directory', 'redirects'} <= set(site)
             <= {'schema_version', 'description', 'pages', 'directory', 'redirects'},
@@ -84,14 +84,19 @@ def validate_site(site):
     require(type(site['schema_version']) is int and site['schema_version'] == 1,
             'unsupported site schema')
     require(site['directory'] == 'docs/directory.json', 'unexpected directory input')
-    require(isinstance(site['pages'], list) and 0 < len(site['pages']) <= len(APPROVED_PAGES),
+    page_limit = len(APPROVED_PAGES) if enforce_approved else MAX_FILES
+    require(isinstance(site['pages'], list) and 0 < len(site['pages']) <= page_limit,
             'invalid declared pages')
-    sources, outputs = set(), set()
+    sources, outputs, unapproved = set(), set(), []
     for page in site['pages']:
         require(isinstance(page, dict) and set(page) == {'source', 'path', 'title', 'license'},
                 'unsupported page declaration')
         source, output = page['source'], page['path']
-        require(isinstance(source, str) and source in APPROVED_PAGES, 'unapproved Markdown input')
+        require(safe_path(source) and source.endswith('.md'), 'unapproved Markdown input')
+        if enforce_approved:
+            require(source in APPROVED_PAGES, 'unapproved Markdown input')
+        elif source not in APPROVED_PAGES:
+            unapproved.append(dict(page))
         require(safe_path(output) and output.endswith('.md'), 'unsafe page output path')
         require(output.casefold() not in {'version.md', 'source.md', 'tasks.md', 'license.md'}
                 and not output.casefold().startswith(('assets/', 'media/', 'licenses/')),
@@ -117,7 +122,21 @@ def validate_site(site):
         require(not source.casefold().startswith(('assets/', 'media/', 'licenses/'))
                 and source.casefold() not in {'version.html', 'source.html', 'tasks.html', 'license.html'},
                 'redirect collides with publisher-owned output')
+    return sources, sorted(unapproved, key=lambda page: page['source'])
+
+
+def validate_site(site):
+    sources, _ = _validate_site(site, enforce_approved=True)
     return sources
+
+
+def inspect_site(site):
+    """Validate site structure and report declared pages not yet in APPROVED_PAGES.
+
+    This helper is strictly for review reporting; payload verification always
+    calls validate_site() and rejects unapproved pages.
+    """
+    return _validate_site(site, enforce_approved=False)
 
 
 def inline_style(value):

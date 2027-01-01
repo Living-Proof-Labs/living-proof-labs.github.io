@@ -16,13 +16,16 @@
   },
   "packageRules": [
     {
-      "description": "Content lock updates require refreshing manifest_sha256 and reviewing the projected pages before merge.",
+      "description": "Isolate content lock updates from routine internal batches so refreshing manifest_sha256 and reviewing declared pages (python3 tools/refresh_content_lock.py --from-lock) does not block or disable automerge for other updates.",
       "matchManagers": [
         "custom.regex"
       ],
       "matchPackageNames": [
         "Living-Proof-Labs/.github"
       ],
+      "groupName": "documentation content",
+      "groupSlug": "documentation-content",
+      "allowedVersions": "/^v(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)$/",
       "automerge": false,
       "platformAutomerge": false
     }

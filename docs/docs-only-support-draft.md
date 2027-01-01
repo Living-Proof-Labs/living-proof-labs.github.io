@@ -24,10 +24,32 @@ python3 tools/docs_source.py SOURCE_COMMIT_OR_RELEASE_TAG > artifacts/docs-sourc
 ```
 
 This prints proposed lock, canonical manifest and API evidence; it does not edit
-the production lock or create tags/releases. Review the complete projected change
-from the current live content, including the Health directory entry already on
-source main. The implementation validates inputs, not editorial approval or
-settings rollout. Publisher #80's live dated-link smoke check remains post-delivery.
+the production lock or create tags/releases. To check or apply a release-backed
+refresh to both `content.lock.json` (preserving Renovate field order) and
+`tests/fixtures/documentation-v1-manifest.json`, run:
+
+```sh
+python3 tools/refresh_content_lock.py --target vX.Y.Z   # or --from-lock / --latest
+python3 tools/refresh_content_lock.py --from-lock --check
+```
+
+When a release declares pages absent from `APPROVED_PAGES` in
+`tools/docs_payload.py`, `refresh_content_lock.py` leaves every file unchanged,
+reports the new page metadata, sizes, Git blob SHA-1 and SHA-256 digests plus a
+proposed allowlist snippet, and exits `2`. Unreviewed pages remain rejected by
+default. On pull requests, if source acquisition fails in CI,
+`.github/workflows/docs.yml` runs `--from-lock --check` read-only with the job's
+existing `DOCS_SOURCE_TOKEN` and writes the report to the job summary without
+altering the failure status. Renovate tracks `content.lock.json` in a separate
+`documentation content` group (`automerge: false`) so stale digests do not hold
+up routine internal updates; Mend-hosted Renovate cannot run repository-defined
+`postUpgradeTasks`, and this repository does not run a second PR updater over
+`content.lock.json`.
+
+Review the complete projected change from the current live content, including
+the Health directory entry already on source main. The implementation validates
+inputs, not editorial approval or settings rollout. Publisher #80's live
+dated-link smoke check remains post-delivery.
 
 After separate review, a normal publisher PR may change `content.lock.json` to
 that proposed lock. `task content` then requires a new, absent `.content` directory

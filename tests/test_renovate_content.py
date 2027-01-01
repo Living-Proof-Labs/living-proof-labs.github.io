@@ -34,8 +34,13 @@ class RenovateContent(unittest.TestCase):
                  if 'Living-Proof-Labs/.github' in r.get('matchPackageNames', [])]
         self.assertEqual(len(rules), 1)
         self.assertEqual(rules[0].get('matchManagers'), ['custom.regex'])
+        self.assertEqual(rules[0].get('groupName'), 'documentation content')
+        self.assertEqual(rules[0].get('groupSlug'), 'documentation-content')
         self.assertIs(rules[0].get('automerge'), False)
         self.assertIs(rules[0].get('platformAutomerge'), False)
+        allowed = rules[0].get('allowedVersions', '')
+        self.assertTrue(allowed.startswith('/') and allowed.endswith('/'), allowed)
+        self.allowed_versions = re.compile(allowed[1:-1])
 
     def search(self, text):
         for pattern in self.patterns:
@@ -116,6 +121,14 @@ class RenovateContent(unittest.TestCase):
             with self.subTest(sample=sample.get('mode', 'legacy'), field=field, value=value):
                 self.assertIsNone(self.search(json.dumps({**sample, field: value})))
                 self.assertIsNone(self.search(json.dumps({**sample, field: value}, sort_keys=True)))
+
+    def test_allowed_versions_accepts_only_stable_semver_tags(self):
+        for valid in ('v0.0.0', 'v1.16.27', 'v1.16.28', 'v2.0.1'):
+            with self.subTest(valid=valid):
+                self.assertIsNotNone(self.allowed_versions.fullmatch(valid))
+        for invalid in ('main', '1.16.28', 'v01.2.3', 'v1.16.28-rc.1', 'v1.16', 'latest'):
+            with self.subTest(invalid=invalid):
+                self.assertIsNone(self.allowed_versions.fullmatch(invalid))
 
 
 if __name__ == '__main__':
