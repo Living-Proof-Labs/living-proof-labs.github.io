@@ -157,7 +157,14 @@ Repositories publish their own manual under `docs.livingprooflabs.com/<repo>/`
 through the shared pieces in `.github/`:
 
 - `.github/actions/build-manual` builds and verifies a repository manual, in
-  `preview` mode for pull requests and `release` mode for a release.
+  `preview` mode for pull requests and `release` mode for a release, inside
+  the pinned `browser-development` container (so `uv` and `task` run in the
+  container rather than remaining on the host runner). Caller environment
+  variables stay excluded by default; pass whitespace-separated variable names
+  via `forward-env` to opt specific values into `task manual:build` and
+  `task manual:verify`. After each container step (and on stop), root-owned
+  workspace entries are restored to the runner directory owner so follow-up
+  host steps can write into `artifacts/manual/html/`.
 - `.github/workflows/publish-pr-previews.yml` is the one reusable deployer for the
   preview feature, called from a thin caller workflow in each repository (it runs on
   `workflow_run` of that repository's pull-request manual workflow, and optionally

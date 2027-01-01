@@ -205,6 +205,23 @@ jobs:
           assert not pathlib.Path(sys.argv[1]).exists(), "state directory must not be mounted in container"
           print("build-manual container boundary smoke check passed.")
           ' "${state_dir}"
+          MANUAL_FORWARD_ENV="GH_TOKEN SYNTHETIC_FORWARD_FLAG" \
+          SYNTHETIC_FORWARD_FLAG="required" \
+          python3 .github/actions/build-manual/container_run.py run python3 -c '
+          import os, pathlib
+          assert os.environ["GH_TOKEN"] == "synthetic-gh-token-placeholder"
+          assert os.environ["SYNTHETIC_FORWARD_FLAG"] == "required"
+          for key in ("SYNTHETIC_SECRET_SENTINEL", "GITHUB_TOKEN", "ACTIONS_RUNTIME_TOKEN", "RUNNER_TEMP", "MANUAL_FORWARD_ENV"):
+              assert key not in os.environ, f"unexpected env leaked: {key}"
+          probe = pathlib.Path("artifacts/ownership-probe/file.txt")
+          probe.parent.mkdir(parents=True, exist_ok=True)
+          probe.write_text("ok\n", encoding="utf-8")
+          print("build-manual opt-in forward-env smoke check passed.")
+          '
+          expected_owner="$(id -u):$(id -g)"
+          test "$(stat -c '%u:%g' artifacts/ownership-probe)" = "${expected_owner}"
+          test "$(stat -c '%u:%g' artifacts/ownership-probe/file.txt)" = "${expected_owner}"
+          rm -rf artifacts/ownership-probe
           test -z "$(find "${state_dir}" -maxdepth 1 -name 'step*.env')"
           python3 .github/actions/build-manual/container_run.py stop
           trap - EXIT INT TERM
