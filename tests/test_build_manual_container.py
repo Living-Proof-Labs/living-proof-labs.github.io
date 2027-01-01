@@ -275,7 +275,8 @@ class ContainerRunTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         env_map = json.loads(result.stdout)
         runner = load_runner()
-        self.assertLessEqual(set(env_map), runner.JOB_CONTAINER_BASE_ENV | runner.ALLOWED_ENV_VARS)
+        # bash -c adds SHLVL (and sometimes _) when executing the probe.
+        self.assertLessEqual(set(env_map) - {'SHLVL', '_'}, runner.JOB_CONTAINER_BASE_ENV | runner.ALLOWED_ENV_VARS)
         self.assertEqual(env_map['MANUAL_VERSION'], '1.2.3')
         self.assertEqual(env_map['SOURCE_COMMIT'], 'abc')
         self.assertEqual(env_map['GITHUB_RUN_ID'], '42')
@@ -300,6 +301,7 @@ class ContainerRunTests(unittest.TestCase):
         self.assertNotEqual(res_start.returncode, 0)
         res_run = self.runner('run', 'task', 'manual:verify')
         self.assertNotEqual(res_run.returncode, 0)
+        self.log.unlink(missing_ok=True)
         res_stop = self.runner('stop')
         self.assertNotEqual(res_stop.returncode, 0)
         self.assertFalse(self.state_dir.is_symlink())

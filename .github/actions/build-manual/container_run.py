@@ -266,8 +266,8 @@ def start() -> int:
     workspace_resolved = Path(workspace).resolve()
     action_root = Path(os.environ['ACTION_PATH']).resolve().parents[2]
     name = container_name()
-    remove_container(name)
     sdir = state_dir(create=True)
+    remove_container(name)
     cmd = [
         'docker', 'run', '-d', '--name', name,
         '-v', f'{workspace}:{workspace}',
