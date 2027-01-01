@@ -194,12 +194,12 @@ def _fetch_tree(commit, get=api):
     return index
 
 
-def _read_blob(index, path, get=api):
+def _read_blob(index, path, get=api, *, max_bytes=MAX_FILE_BYTES):
     entry = index.get(path, {})
     require(entry.get('type') == 'blob' and entry.get('mode') == '100644'
-            and type(entry.get('size')) is int and 0 <= entry['size'] <= MAX_FILE_BYTES
+            and type(entry.get('size')) is int and 0 <= entry['size'] <= max_bytes
             and hex_digest(entry.get('sha'), 40), 'unsafe or missing source blob: ' + path)
-    blob = get(PREFIX + '/git/blobs/' + entry['sha'], limit=MAX_FILE_BYTES * 2)
+    blob = get(PREFIX + '/git/blobs/' + entry['sha'], limit=max_bytes * 2)
     require(blob.get('encoding') == 'base64' and blob.get('sha') == entry['sha'],
             'invalid source blob encoding or identity')
     data = base64.b64decode(''.join(blob['content'].split()), validate=True)
@@ -233,13 +233,16 @@ def fetch_blobs(commit, get=api):
 
 def _validate_stable_release(release, expected_tag=None):
     from check_content_pin import TAG_PATTERN
+    require(isinstance(release, dict), 'expected a published immutable source release')
     tag = release.get('tag_name')
     require(isinstance(tag, str) and TAG_PATTERN.fullmatch(tag), 'invalid stable source release tag')
     if expected_tag is not None:
         require(tag == expected_tag, 'invalid stable source release tag')
+    published_at = release.get('published_at')
     require(release.get('immutable') is True
             and release.get('draft') is False and release.get('prerelease') is False
-            and release.get('published_at'), 'expected a published immutable source release')
+            and isinstance(published_at, str) and bool(published_at.strip()),
+            'expected a published immutable source release')
     return tag
 
 
@@ -354,10 +357,17 @@ def inspect_candidate(ref, get=api):
     removed_approved = sorted(APPROVED_PAGES - declared_sources)
     if unapproved:
         new_pages = []
+        total_bytes = 0
         for page in unapproved:
             entry = dict(page)
             try:
-                (_, data), git_sha = _read_blob(index, page['source'], get)
+                meta = index.get(page['source'], {})
+                if type(meta.get('size')) is int and meta['size'] > MAX_TEXT_BYTES:
+                    raise ValueError('text input exceeds size limit')
+                if type(meta.get('size')) is int and total_bytes + meta['size'] > MAX_PAYLOAD_BYTES:
+                    raise ValueError('payload exceeds size limit')
+                (_, data), git_sha = _read_blob(index, page['source'], get, max_bytes=MAX_TEXT_BYTES)
+                total_bytes += len(data)
                 entry['size'] = len(data)
                 entry['git_sha'] = git_sha
                 entry['sha256'] = hashlib.sha256(data).hexdigest()
@@ -377,7 +387,9 @@ def inspect_candidate(ref, get=api):
             'source_checks': checks,
             'new_pages': new_pages,
             'removed_approved_pages': removed_approved,
-            'proposed_approved_pages': sorted(APPROVED_PAGES | {page['source'] for page in unapproved}),
+            'proposed_approved_pages': sorted(
+                APPROVED_PAGES | {page['source'] for page in new_pages if not page.get('validation_error')}
+            ),
         }
     sources = validate_site(site)
     blobs = _fetch_blobs_from_tree(index, site_blob, sources, get)

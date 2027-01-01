@@ -87,7 +87,7 @@ def _validate_site(site, *, enforce_approved):
     page_limit = len(APPROVED_PAGES) if enforce_approved else MAX_FILES
     require(isinstance(site['pages'], list) and 0 < len(site['pages']) <= page_limit,
             'invalid declared pages')
-    sources, outputs, unapproved = set(), set(), []
+    sources, sources_cf, outputs, unapproved = set(), set(), set(), []
     for page in site['pages']:
         require(isinstance(page, dict) and set(page) == {'source', 'path', 'title', 'license'},
                 'unsupported page declaration')
@@ -101,11 +101,13 @@ def _validate_site(site, *, enforce_approved):
         require(output.casefold() not in {'version.md', 'source.md', 'tasks.md', 'license.md'}
                 and not output.casefold().startswith(('assets/', 'media/', 'licenses/')),
                 'page collides with publisher-owned output')
-        require(source not in sources and output.casefold() not in outputs, 'duplicate page declaration')
+        require(source.casefold() not in sources_cf and output.casefold() not in outputs,
+                'duplicate page declaration')
         # Organization pages are Apache-2.0 only (collaboration-guidelines#162).
         require(text(page['title']) and page['license'] == 'Apache-2.0',
                 'invalid page metadata')
         sources.add(source)
+        sources_cf.add(source.casefold())
         outputs.add(output.casefold())
     require('index.md' in outputs and 'docs/index.md' in sources, 'missing landing page')
     redirects = site['redirects']

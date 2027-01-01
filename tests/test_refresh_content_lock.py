@@ -240,12 +240,194 @@ class RefreshContentLockTests(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as tmpdir:
             root = _make_root(tmpdir, prior_lock)
+            report_path = root / 'report.json'
             stdout = io.StringIO()
             with contextlib.redirect_stdout(stdout):
-                code = refresh_content_lock.main(['--target', 'v1.17.1', '--root', str(root)], get=get)
+                code = refresh_content_lock.main(
+                    ['--target', 'v1.17.1', '--root', str(root), '--report-json', str(report_path)],
+                    get=get,
+                )
             self.assertEqual(code, 2)
             self.assertIn('active markup is not allowed', stdout.getvalue())
             self.assertNotIn(f"    '{new_source}',", stdout.getvalue())
+            report = json.loads(report_path.read_text())
+            self.assertNotIn(new_source, report['proposed_approved_pages'])
+
+    def test_unapproved_page_edge_cases_never_fetch_oversized_blobs(self):
+        cases = [
+            ('symlink', 'docs/link.md', {'mode': '120000', 'type': 'blob', 'size': 6, 'sha': '1' * 40}, b'target', 'unsafe or missing'),
+            ('missing', 'docs/missing.md', None, None, 'unsafe or missing'),
+            ('invalid_utf8', 'docs/bad-utf8.md', None, b'\xff\xfe', 'codec'),
+            ('nul', 'docs/nul.md', None, b'# Title\x00bad', 'NUL'),
+            ('oversized', 'docs/huge.md', {'mode': '100644', 'type': 'blob', 'size': docs_payload.MAX_TEXT_BYTES + 1, 'sha': '2' * 40}, None, 'size limit'),
+        ]
+        for label, source, custom_entry, data, expected in cases:
+            with self.subTest(case=label):
+                site, blobs = fixture()
+                site['pages'].append({
+                    'source': source,
+                    'path': f'{label}.md',
+                    'title': f'Case {label}',
+                    'license': 'Apache-2.0',
+                })
+                blobs['docs/site.json'] = ('100644', json.dumps(site).encode())
+                if data is not None and custom_entry is None:
+                    blobs[source] = ('100644', data)
+                base_get, objects = api_fixture(blobs, evidence())
+                _add_release(objects, 'v1.17.2', COMMIT)
+                tree = objects[PREFIX + f'/git/trees/{COMMIT}?recursive=1']['tree']
+                if custom_entry is not None:
+                    tree.append({'path': source, **custom_entry})
+                fetched = []
+
+                def get(path, **kwargs):
+                    fetched.append(path)
+                    return base_get(path, **kwargs)
+
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    root = _make_root(tmpdir, {
+                        'mode': 'documentation-v1',
+                        'repository': 'Living-Proof-Labs/.github',
+                        'commit': 'b' * 40,
+                        'manifest_sha256': 'c' * 64,
+                        'release_tag': 'v1.16.27',
+                    })
+                    report_path = root / 'report.json'
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        code = refresh_content_lock.main(
+                            ['--target', 'v1.17.2', '--root', str(root), '--report-json', str(report_path)],
+                            get=get,
+                        )
+                    self.assertEqual(code, 2)
+                    report = json.loads(report_path.read_text())
+                    self.assertNotIn(source, report['proposed_approved_pages'])
+                    self.assertIn(expected, report['new_pages'][0]['validation_error'])
+                    if custom_entry is not None:
+                        self.assertNotIn(PREFIX + '/git/blobs/' + custom_entry['sha'], fetched)
+
+    def test_bare_commit_target_and_commit_only_lock_and_legacy_rejection(self):
+        _, blobs = fixture()
+        get, _ = api_fixture(blobs, evidence())
+        expected_manifest = docs_payload.payload_manifest(COMMIT, blobs)
+        expected_digest = hashlib.sha256(expected_manifest).hexdigest()
+        commit_only = {
+            'mode': 'documentation-v1',
+            'repository': 'Living-Proof-Labs/.github',
+            'commit': COMMIT,
+            'manifest_sha256': '0' * 64,
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = _make_root(tmpdir, commit_only)
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                code = refresh_content_lock.main(['--target', COMMIT, '--root', str(root)], get=get)
+            self.assertEqual(code, 0)
+            updated = json.loads((root / 'content.lock.json').read_text())
+            self.assertNotIn('release_tag', updated)
+            self.assertEqual(updated['manifest_sha256'], expected_digest)
+            self.assertEqual((root / 'content.lock.json').stat().st_mode & 0o777, 0o644)
+            self.assertEqual((root / 'tests/fixtures/documentation-v1-manifest.json').stat().st_mode & 0o777, 0o644)
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = refresh_content_lock.main(['--from-lock', '--check', '--root', str(root)], get=get)
+            self.assertEqual(code, 0)
+
+            # Legacy tag-only lock fails cleanly in resolve_target.
+            (root / 'content.lock.json').write_text(json.dumps({
+                'repository': 'Living-Proof-Labs/.github',
+                'tag': 'v1.0.0',
+                'commit': COMMIT,
+            }))
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                code = refresh_content_lock.main(['--from-lock', '--check', '--root', str(root)], get=get)
+            self.assertEqual(code, 1)
+            self.assertIn('documentation-v1', stderr.getvalue())
+
+    def test_from_lock_reports_commit_mismatch_and_latest_synced(self):
+        _, blobs = fixture()
+        tag = 'v1.16.28'
+        get, objects = api_fixture(blobs, evidence())
+        _add_release(objects, tag, COMMIT, latest=True)
+        mismatched_lock = {
+            'mode': 'documentation-v1',
+            'repository': 'Living-Proof-Labs/.github',
+            'commit': 'b' * 40,
+            'manifest_sha256': '0' * 64,
+            'release_tag': tag,
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = _make_root(tmpdir, mismatched_lock)
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                code = refresh_content_lock.main(['--from-lock', '--check', '--root', str(root)], get=get)
+            self.assertEqual(code, 1)
+            self.assertIn('Current `commit`:** `' + 'b' * 40 + '`', stdout.getvalue())
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(refresh_content_lock.main(['--from-lock', '--root', str(root)], get=get), 0)
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                code = refresh_content_lock.main(['--latest', '--root', str(root)], get=get)
+            self.assertEqual(code, 0)
+            self.assertIn('`synced`', stdout.getvalue())
+
+    def test_latest_rejects_empty_published_at_and_non_dict_release(self):
+        _, blobs = fixture()
+        get, objects = api_fixture(blobs, evidence())
+        _add_release(objects, 'v1.16.29', COMMIT, latest=True)
+        for bad_release in (
+            dict(objects[PREFIX + '/releases/latest'], published_at=''),
+            dict(objects[PREFIX + '/releases/latest'], published_at='   '),
+            dict(objects[PREFIX + '/releases/latest'], published_at=123),
+            ['not-a-dict'],
+        ):
+            objects[PREFIX + '/releases/latest'] = bad_release
+            with self.subTest(bad_release=bad_release), self.assertRaises(ValueError):
+                latest_release_tag(get)
+
+    def test_summary_escapes_untrusted_markdown_and_error_detail(self):
+        site, blobs = fixture()
+        new_source = 'docs/escaped.md'
+        site['pages'].append({
+            'source': new_source,
+            'path': 'escaped.md',
+            'title': r'A \| <b>bold</b> [x](https://example.org) `tick`',
+            'license': 'Apache-2.0',
+        })
+        blobs['docs/site.json'] = ('100644', json.dumps(site).encode())
+        blobs[new_source] = ('100644', b'# Safe\n')
+        get, objects = api_fixture(blobs, evidence())
+        _add_release(objects, 'v1.17.3', COMMIT)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = _make_root(tmpdir, {
+                'mode': 'documentation-v1',
+                'repository': 'Living-Proof-Labs/.github',
+                'commit': COMMIT,
+                'manifest_sha256': 'bad`value\n## injected',
+                'release_tag': 'v1.16.27',
+            })
+            summary = root / 'summary.md'
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = refresh_content_lock.main(
+                    ['--target', 'v1.17.3', '--root', str(root), '--summary-md', str(summary)],
+                    get=get,
+                )
+            self.assertEqual(code, 2)
+            text = summary.read_text()
+            self.assertIn(r'A \\\| \<b\>bold\</b\> \[x\](https://example.org) \`tick\`', text)
+
+            # Error path wraps newlines/backticks safely in a fenced code span.
+            def boom(path, **kwargs):
+                raise ValueError('bad key `x`\n## forged heading')
+
+            with contextlib.redirect_stderr(io.StringIO()):
+                code = refresh_content_lock.main(
+                    ['--target', 'v1.17.3', '--root', str(root), '--summary-md', str(summary)],
+                    get=boom,
+                )
+            self.assertEqual(code, 1)
+            err_text = summary.read_text()
+            self.assertIn('``bad key `x` ## forged heading``', err_text)
+            self.assertNotIn('\n## forged heading', err_text)
 
     def test_failed_source_evidence_exits_one_and_writes_nothing(self):
         _, blobs = fixture()

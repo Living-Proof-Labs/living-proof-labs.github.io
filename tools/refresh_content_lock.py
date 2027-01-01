@@ -33,7 +33,7 @@ def format_lock(lock):
 
 
 def verify_renovate_match(lock_text, lock, renovate_path):
-    """Fail if the formatted lock would stop matching renovate.json."""
+    """Fail if the formatted lock does not match renovate.json expectations."""
     if not renovate_path.is_file():
         return
     config = json.loads(renovate_path.read_text(encoding='utf-8'))
@@ -49,45 +49,69 @@ def verify_renovate_match(lock_text, lock, renovate_path):
         for raw in managers[0]['matchStrings']
         for match in re.finditer(raw.replace('(?<', '(?P<'), lock_text)
     ]
+    expected_tag = lock.get('release_tag')
+    if expected_tag is None:
+        if matches:
+            raise ValueError(
+                f'expected documentation-v1 lock without release_tag not to match renovate.json, got {len(matches)}'
+            )
+        return
     if len(matches) != 1:
         raise ValueError(f'expected content.lock.json to match renovate.json exactly once, got {len(matches)}')
     captured = matches[0].groupdict()
-    expected_tag = lock.get('release_tag')
-    if expected_tag is not None:
-        if (captured.get('depName') != lock['repository']
-                or captured.get('currentValue') != expected_tag
-                or captured.get('currentDigest') != lock['commit']):
-            raise ValueError('renovate.json captures do not match formatted content.lock.json')
+    if (captured.get('depName') != lock['repository']
+            or captured.get('currentValue') != expected_tag
+            or captured.get('currentDigest') != lock['commit']):
+        raise ValueError('renovate.json captures do not match formatted content.lock.json')
 
 
 def atomic_write(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
+    mode = (path.stat().st_mode & 0o777) if path.exists() else 0o644
     fd, tmp_name = tempfile.mkstemp(prefix=f'.{path.name}.', dir=path.parent)
     try:
         with os.fdopen(fd, 'wb') as handle:
             handle.write(data)
+        os.chmod(tmp_name, mode)
         os.replace(tmp_name, path)
     finally:
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
 
 
-def _target_flag(target):
-    return f'--target {target}' if target and not re.fullmatch(r'[0-9a-f]{40}', target) else f'--target {target}'
+def _single_line(value):
+    return str(value).replace('\r', ' ').replace('\n', ' ')
+
+
+def _md_cell(value):
+    text = _single_line(value)
+    for char in ('\\', '|', '<', '>', '[', ']', '`'):
+        text = text.replace(char, '\\' + char)
+    return text
+
+
+def _md_code(value):
+    text = _single_line(value)
+    longest = max((len(match.group(0)) for match in re.finditer(r'`+', text)), default=0)
+    fence = '`' * (longest + 1)
+    if text.startswith(('`', ' ')) or text.endswith(('`', ' ')):
+        return f'{fence} {text} {fence}'
+    return f'{fence}{text}{fence}'
 
 
 def render_summary(result):
     tag = result.get('release_tag') or '(commit)'
     commit = result['commit']
+    refresh_ref = result.get('release_tag') or commit
     checks = result.get('source_checks', {})
     run_url = checks.get('url', 'unavailable')
     job_ids = ', '.join(f"{job['name']} (`{job['id']}`)" for job in checks.get('jobs', []))
     lines = ['## Documentation content lock status', '']
-    lines.append(f"- **Source:** `{result['repository']}` `{tag}` (`{commit}`)")
+    lines.append(f"- **Source:** {_md_code(result['repository'])} {_md_code(tag)} ({_md_code(commit)})")
     lines.append(f"- **Source verification run:** {run_url}")
     if job_ids:
         lines.append(f"- **Verified required jobs:** {job_ids}")
-    lines.append(f"- **Status:** `{result['status']}`")
+    lines.append(f"- **Status:** {_md_code(result['status'])}")
     lines.append('')
 
     if result['status'] == 'review_required':
@@ -103,13 +127,12 @@ def render_summary(result):
         lines.append('| --- | --- | --- | --- | --- | --- | --- | --- |')
         for page in result['new_pages']:
             size = page.get('size', 'n/a')
-            sha256 = f"`{page['sha256']}`" if page.get('sha256') else 'n/a'
-            git_sha = f"`{page['git_sha']}`" if page.get('git_sha') else 'n/a'
-            validation = page.get('validation_error') or 'ok'
-            title = str(page.get('title', '')).replace('|', '\\|')
+            sha256 = _md_code(page['sha256']) if page.get('sha256') else 'n/a'
+            git_sha = _md_code(page['git_sha']) if page.get('git_sha') else 'n/a'
+            validation = _md_cell(page.get('validation_error') or 'ok')
             lines.append(
-                f"| `{page['source']}` | `{page['path']}` | {title} | "
-                f"`{page['license']}` | {size} | {sha256} | {git_sha} | {validation} |"
+                f"| {_md_code(page['source'])} | {_md_code(page['path'])} | {_md_cell(page.get('title', ''))} | "
+                f"{_md_code(page['license'])} | {size} | {sha256} | {git_sha} | {validation} |"
             )
         lines.append('')
         lines.append('Proposed `APPROVED_PAGES` additions (review before applying):')
@@ -123,31 +146,33 @@ def render_summary(result):
             lines.append('')
             lines.append('Approved pages not declared in this source release (not auto-removed):')
             for source in result['removed_approved_pages']:
-                lines.append(f"- `{source}`")
+                lines.append(f"- {_md_code(source)}")
         lines.append('')
         lines.append('Next step after reviewing and approving the page(s) in `tools/docs_payload.py`:')
         lines.append('')
-        lines.append(f"```sh\npython3 tools/refresh_content_lock.py {_target_flag(result.get('release_tag') or commit)}\n```")
+        lines.append(f"```sh\npython3 tools/refresh_content_lock.py --target {refresh_ref}\n```")
         return '\n'.join(lines) + '\n'
 
     lock = result['proposed_lock']
-    lines.append(f"- **Expected `manifest_sha256`:** `{lock['manifest_sha256']}`")
-    if result.get('current_manifest_sha256'):
-        lines.append(f"- **Current `manifest_sha256`:** `{result['current_manifest_sha256']}`")
+    if result.get('current_commit') and result['current_commit'] != lock['commit']:
+        lines.append(f"- **Current `commit`:** {_md_code(result['current_commit'])}")
+    lines.append(f"- **Expected `manifest_sha256`:** {_md_code(lock['manifest_sha256'])}")
+    if result.get('current_manifest_sha256') is not None:
+        lines.append(f"- **Current `manifest_sha256`:** {_md_code(result['current_manifest_sha256'])}")
     if result.get('stale_files'):
-        lines.append(f"- **Out-of-sync files:** {', '.join(f'`{name}`' for name in result['stale_files'])}")
+        lines.append(f"- **Out-of-sync files:** {', '.join(_md_code(name) for name in result['stale_files'])}")
     if result.get('updated_files'):
-        lines.append(f"- **Updated files:** {', '.join(f'`{name}`' for name in result['updated_files'])}")
+        lines.append(f"- **Updated files:** {', '.join(_md_code(name) for name in result['updated_files'])}")
     if result.get('removed_approved_pages'):
         lines.append(
             '- **Approved pages not declared in this source release (not auto-removed):** '
-            + ', '.join(f'`{source}`' for source in result['removed_approved_pages'])
+            + ', '.join(_md_code(source) for source in result['removed_approved_pages'])
         )
     if result['status'] == 'stale':
         lines.append('')
         lines.append('Refresh `content.lock.json` and the manifest fixture together:')
         lines.append('')
-        lines.append(f"```sh\npython3 tools/refresh_content_lock.py {_target_flag(result.get('release_tag') or commit)}\n```")
+        lines.append(f"```sh\npython3 tools/refresh_content_lock.py --target {refresh_ref}\n```")
     elif result['status'] == 'updated':
         lines.append('')
         lines.append('Next steps: run `task content`, `task content:pin`, and `task verify`.')
@@ -186,11 +211,16 @@ def refresh_content_lock(ref, *, root=ROOT, check=False, get=None):
     current_lock_bytes = lock_path.read_bytes() if lock_path.is_file() else None
     current_fixture_bytes = fixture_path.read_bytes() if fixture_path.is_file() else None
     current_manifest_sha = None
+    current_commit = None
     if current_lock_bytes is not None:
         try:
-            current_manifest_sha = json.loads(current_lock_bytes.decode('utf-8')).get('manifest_sha256')
+            current_lock = json.loads(current_lock_bytes.decode('utf-8'))
+            if isinstance(current_lock, dict):
+                current_manifest_sha = current_lock.get('manifest_sha256')
+                current_commit = current_lock.get('commit')
         except (UnicodeDecodeError, json.JSONDecodeError):
             current_manifest_sha = None
+            current_commit = None
 
     stale_files = []
     if current_lock_bytes != lock_bytes:
@@ -200,6 +230,7 @@ def refresh_content_lock(ref, *, root=ROOT, check=False, get=None):
 
     report = {key: value for key, value in inspection.items() if key != 'manifest_bytes'}
     report['current_manifest_sha256'] = current_manifest_sha
+    report['current_commit'] = current_commit
     report['stale_files'] = stale_files
     report['updated_files'] = []
 
@@ -235,6 +266,8 @@ def resolve_target(args, root, get=None):
     if not lock_path.is_file():
         raise ValueError(f'missing {LOCK_REL}; pass --target vX.Y.Z or --latest')
     lock = json.loads(lock_path.read_text(encoding='utf-8'))
+    if not isinstance(lock, dict) or lock.get('mode') != 'documentation-v1':
+        raise ValueError(f'{LOCK_REL} is not a documentation-v1 lock; pass --target vX.Y.Z or --latest')
     target = lock.get('release_tag') or lock.get('commit')
     if not target:
         raise ValueError(f'{LOCK_REL} has neither release_tag nor commit; pass --target vX.Y.Z')
@@ -280,7 +313,7 @@ def main(argv=None, get=None):
         if args.summary_md:
             write_text_output(
                 args.summary_md,
-                f'## Documentation content lock status\n\n- **Status:** `error`\n- **Detail:** {error}\n',
+                f'## Documentation content lock status\n\n- **Status:** `error`\n- **Detail:** {_md_code(error)}\n',
                 append=args.append_summary,
             )
         return 1

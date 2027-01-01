@@ -37,8 +37,9 @@ When a release declares pages absent from `APPROVED_PAGES` in
 `tools/docs_payload.py`, `refresh_content_lock.py` leaves every file unchanged,
 reports the new page metadata, sizes, Git blob SHA-1 and SHA-256 digests plus a
 proposed allowlist snippet, and exits `2`. Unreviewed pages remain rejected by
-default. On pull requests, if source acquisition fails in CI,
-`.github/workflows/docs.yml` runs `--from-lock --check` read-only with the job's
+default. When source acquisition fails in the `build` job of
+`.github/workflows/docs.yml` (`pull_request`, `workflow_dispatch`, and
+post-release `push`), CI runs `--from-lock --check` read-only with the job's
 existing `DOCS_SOURCE_TOKEN` and writes the report to the job summary without
 altering the failure status. Renovate tracks `content.lock.json` in a separate
 `documentation content` group (`automerge: false`) so stale digests do not hold
